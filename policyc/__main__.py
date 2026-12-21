@@ -1,0 +1,162 @@
+"""policyc command line: compile | check | serve | egress | sandbox | audit."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+from datetime import datetime, timezone
+
+from . import audit, emit, ir
+from .compiler import CompileFailed, compile_files
+from .pdp import Session, decide
+
+
+def _clock_from_env() -> tuple[callable, str]:
+    """POLICYC_NOW pins the gateway's start time (demo/test only); the clock then runs normally."""
+    pinned = os.environ.get("POLICYC_NOW")
+    if not pinned:
+        return time.time, "system"
+    offset = datetime.fromisoformat(pinned).timestamp() - time.time()
+    print(f"WARNING: clock pinned to start at {pinned} (POLICYC_NOW); audit entries say clock=pinned",
+          file=sys.stderr)
+    return (lambda: time.time() + offset), "pinned"
+
+
+def cmd_compile(a: argparse.Namespace) -> int:
+    try:
+        artifact = compile_files(a.policy, a.catalog)
+    except CompileFailed as e:
+        print(f"compile FAILED ({len(e.errors)} clause(s)); nothing was written:", file=sys.stderr)
+        for err in e.errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
+    print(emit.report(artifact))
+    for path in emit.write_all(artifact, a.out):
+        print(f"wrote {path}")
+    return 0
+
+
+def cmd_check(a: argparse.Namespace) -> int:
+    """Offline decision for one call: no server, no network. Prints the decision as JSON."""
+    artifact, _ = ir.load(a.controls)
+    now = datetime.fromisoformat(a.at).timestamp() if a.at else time.time()
+    session = Session(id="offline", agent=a.agent, created=now)
+    for spec in a.step_up:
+        role, _, age = spec.partition("@")
+        session.step_ups.append({"role": role, "user": "offline", "at": now - float(age or 0)})
+    for flag in a.flag:
+        session.flags[flag] = {"by": "offline", "reason": "check", "at": now, "expires": None}
+    d = decide(artifact, a.tool, json.loads(a.args), session, now)
+    print(json.dumps({"decision": "allow" if d.allow else "deny", "denied_by": d.denials,
+                      "exceptions": d.exceptions}, indent=2))
+    return 0 if d.allow else 3
+
+
+def cmd_serve(a: argparse.Namespace) -> int:
+    from .pep import Gateway, serve
+    artifact, sha = ir.load(a.controls)
+    clock, label = _clock_from_env()
+    env = os.environ
+    gw = Gateway(artifact, sha, audit.AuditLog(a.audit, clock), agent_token=env.get("AGENT_TOKEN", ""),
+                 admin_token=env.get("ADMIN_TOKEN", ""), proxy_token=env.get("PROXY_TOKEN", ""),
+                 upstream=a.upstream, upstream_token=env.get("GATEWAY_TOKEN", ""),
+                 sandbox=a.sandbox, sandbox_token=env.get("SANDBOX_TOKEN", ""), clock=clock, clock_label=label)
+    print(f"policyc PEP on :{a.port} enforcing {[c['id'] for c in artifact['controls']]} "
+          f"(controls sha256 {sha[:16]})", flush=True)
+    serve(gw, port=a.port).serve_forever()
+    return 0
+
+
+def cmd_egress(a: argparse.Namespace) -> int:
+    from .egress import EgressProxy, pdp_client
+    print(f"policyc egress proxy on :{a.port}, deciding via {a.pdp}", flush=True)
+    EgressProxy(("0.0.0.0", a.port), pdp_client(a.pdp, os.environ.get("PROXY_TOKEN", ""))).serve_forever()
+    return 0
+
+
+def cmd_sandbox(a: argparse.Namespace) -> int:
+    from .sandbox import serve
+    print(f"policyc sandbox runner on :{a.port}, egress via {a.proxy}", flush=True)
+    serve(os.environ.get("SANDBOX_TOKEN", ""), a.proxy, port=a.port).serve_forever()
+    return 0
+
+
+def cmd_audit(a: argparse.Namespace) -> int:
+    ok, n, head, error = audit.verify(a.file)
+    if a.action == "verify":
+        print(f"{'OK' if ok else 'BROKEN'}: {n} entries verified; head {head[:16]}" + (f"; {error}" if error else ""))
+        return 0 if ok else 2
+    clauses = {}
+    if a.controls:
+        artifact, _ = ir.load(a.controls)
+        clauses = {c["id"]: c for c in artifact["controls"]}
+    for e in audit.entries(a.file):
+        when = datetime.fromtimestamp(e["ts"], timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
+        if e["event"] != "tool.call":
+            detail = {k: v for k, v in e.items() if k not in ("seq", "ts", "event", "prev", "hash", "session")}
+            print(f"#{e['seq']:<3} {when}  {e['event']:<15} {json.dumps(detail)}")
+            continue
+        print(f"#{e['seq']:<3} {when}  {e['decision'].upper():<5} {e['tool']:<20} agent={e['agent']} via={e['via']}")
+        for d in e["denied_by"]:
+            print(f"       denied by {d['control']}: {d['reason']}")
+            if d["control"] in clauses:
+                c = clauses[d["control"]]
+                print(f"       clause ({c['source']['file']}:{c['source']['line']}): \"{c['text']}\"")
+        for x in e["exceptions"]:
+            print(f"       allowed by exception to {x['control']} via {x['via']}: {json.dumps(x['detail'])}")
+    print(f"chain: {'OK' if ok else 'BROKEN'} ({n} entries){'; ' + error if error else ''}")
+    return 0 if ok else 2
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="policyc", description=__doc__)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    c = sub.add_parser("compile", help="compile English policies into build artifacts")
+    c.add_argument("policy")
+    c.add_argument("--catalog", required=True)
+    c.add_argument("--out", default="build")
+    c.set_defaults(func=cmd_compile)
+
+    c = sub.add_parser("check", help="offline decision for one tool call (exit 0 allow, 3 deny)")
+    c.add_argument("--controls", default="build/controls.json")
+    c.add_argument("--tool", required=True)
+    c.add_argument("--args", default="{}")
+    c.add_argument("--agent", default="clinical-assistant")
+    c.add_argument("--at", help="ISO time, e.g. 2026-12-22T22:30:00+02:00")
+    c.add_argument("--step-up", action="append", default=[], metavar="ROLE@AGE_S")
+    c.add_argument("--flag", action="append", default=[])
+    c.set_defaults(func=cmd_check)
+
+    c = sub.add_parser("serve", help="run the policy enforcement point (PEP)")
+    c.add_argument("--controls", default="build/controls.json")
+    c.add_argument("--audit", default="audit/audit.jsonl")
+    c.add_argument("--port", type=int, default=8091)
+    c.add_argument("--upstream", default="", help="lab MCP gateway stub, e.g. http://mcp-gateway:8090")
+    c.add_argument("--sandbox", default="", help="sandbox runner, e.g. http://sandbox:8092")
+    c.set_defaults(func=cmd_serve)
+
+    c = sub.add_parser("egress", help="run the egress proxy for the script sandbox")
+    c.add_argument("--pdp", required=True, help="PEP base URL, e.g. http://pep:8091")
+    c.add_argument("--port", type=int, default=3128)
+    c.set_defaults(func=cmd_egress)
+
+    c = sub.add_parser("sandbox", help="run the script sandbox runner")
+    c.add_argument("--proxy", default="egress:3128")
+    c.add_argument("--port", type=int, default=8092)
+    c.set_defaults(func=cmd_sandbox)
+
+    c = sub.add_parser("audit", help="verify or show the hash-chained audit log")
+    c.add_argument("action", choices=["verify", "show"])
+    c.add_argument("file")
+    c.add_argument("--controls", help="artifact to quote clauses from (show)")
+    c.set_defaults(func=cmd_audit)
+
+    a = p.parse_args(argv)
+    return a.func(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
