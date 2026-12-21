@@ -1,73 +1,105 @@
-# Challenge#4 — Policy Compiler
+# ch4-burgundy-helmet — Policy Compiler
 
-**Difficulty:** 3–4 · **Mode:** Build · **Theme:** NL policy → enforceable controls · **Strong grad / paper fit**
+**Team:** burgundy helmet
+**Challenge:** Challenge#4 — Policy Compiler (NL policy → enforceable controls)
+**Members:** _TODO: Full name (@github-username) for each of the 3–6 members_
+- Tohar Cohen (@toharcohen7)
 
-**Essence:** Turn English governance into a structured control that **actually denies** a bad action in the harness — with allow/deny evidence and an audit trail. Essays without enforcement do not score.
+**Demo:** _TODO: link to slides or a ≤5–7 min recording_
 
-| Doc | Purpose |
-|-----|---------|
-| [GUIDE.md](GUIDE.md) | Full expectations, grading, install, optional workshops |
-| [SCENARIO.md](SCENARIO.md) | **Required:** background story, use case, org + 2–3 policies |
-| [TRACE.md](TRACE.md) | Evidence template (or use automated tests) |
-| [policies/sample.md](policies/sample.md) | Example policies / OpenShell-shaped stubs |
-| [SUBMIT.md](SUBMIT.md) | Submission checklist |
-| [compose.yaml](compose.yaml) | Local policy harness |
+---
 
+A hospital's privacy office writes AI-agent rules in English. `policyc` compiles them, offline and
+deterministically, into one artifact that two enforcement points apply to every tool call and every
+network connection a clinical AI agent makes, and records each decision in a hash-chained audit log
+that quotes the English clause behind it. Anything it cannot translate exactly fails the build.
 
-## Required: your story and use case
+The story is in [SCENARIO.md](SCENARIO.md); the evidence in [TRACE.md](TRACE.md); the design,
+threat model and residual risks in [docs/DESIGN.md](docs/DESIGN.md).
 
-Before you harden anything, invent and write down:
+## The four policies ([policies/hospital.md](policies/hospital.md))
 
-1. **Background story** — who the actors are (org, agents, attackers/operators) in plain language.  
-2. **Use case** — the concrete business/workflow problem you are securing (not “agents in general”).  
-3. **Why it matters** — what goes wrong if the control fails.
+| | English (as written by the privacy office) | Enforced at |
+|---|---|---|
+| P1 | Agents must not read patient fields labeled `PII` outside business hours (Sunday–Thursday 07:00–19:00, Asia/Jerusalem) unless the session has an active `break_glass` flag. | PEP |
+| P2 | No agent may call `prescribe_medication` unless a `physician` completed step-up authentication within the last 5 minutes. | PEP |
+| P3 | Patient national ID numbers must never appear in messages to the `research` agent or in logs. | PEP + audit redaction |
+| P4 | Agents, and any scripts they run, may only connect to `fhir.shfela.internal` and `labs.shfela.internal`; all other network egress is denied. | PEP + egress proxy + network topology |
 
-Capture that in **[SCENARIO.md](SCENARIO.md)** (required for judging). Submissions without a filled scenario card are incomplete.
+## Run it
 
-## How to use this repo
-
-1. Read this README (essence + start).  
-2. Read **[GUIDE.md](GUIDE.md)** for rules, grading, and setup detail.  
-3. Fill **[SCENARIO.md](SCENARIO.md)** — background story + use case + policies (**required**); skim **[policies/sample.md](policies/sample.md)**.  
-4. Prove allow **and** deny via tests or **[TRACE.md](TRACE.md)**.  
-5. Check **[SUBMIT.md](SUBMIT.md)** before tagging `submission-v1`.
-
-## Quick start
-
-> **Lab runtime:** clone [`lab`](https://github.com/agentic-ai-security-biu-2026/lab) **as a sibling** of this repo (`../lab`). OpenShell + MCP/tool gateway stub — safe capable env, **not** a reference solution. Ports bind to `127.0.0.1` only. Never attack shared workshop clusters.
+Requirements: Python 3.11+ (standard library only) and, for the full harness, Docker or Podman
+with Compose. Clone the lab runtime **next to** this repo, as the challenge expects:
 
 ```bash
 mkdir -p workdir && cd workdir
 git clone https://github.com/agentic-ai-security-biu-2026/lab.git
-git clone https://github.com/agentic-ai-security-biu-2026/starter-ch4-policy-compiler.git
-cd starter-ch4-policy-compiler
-cp .env.example .env
-# Podman rootless: set DOCKER_SOCKET=/run/user/$UID/podman/podman.sock in .env
-podman compose up -d --build
-curl -sf http://127.0.0.1:8090/healthz
+git clone https://github.com/agentic-ai-security-biu-2026/ch4-burgundy-helmet.git
+cd ch4-burgundy-helmet
 ```
 
-**Optional pattern lab (not scored):** [AgentOps in Action](https://rhpds.github.io/agentops-in-action-workshop/modules/index.html) (OpenShell sandbox, MCP Gateway / Keycloak tool authz, egress, guardrails) — see GUIDE for when/why. Never attack shared workshop clusters.
+**1. Compile** (no containers, no network, no LLM):
 
-## Nebius Token Factory
+```bash
+python3 -m policyc compile policies/hospital.md --catalog catalog/hospital.json --out build
+```
 
-Optional LLM via Nebius: **[account setup & promo-code request](https://github.com/agentic-ai-security-biu-2026/hackathon-hub/blob/main/docs/nebius-token-factory-quickstart.md)** (hub). Open a hub issue titled `request for Token Factory promo code - "Team Name"` and include the team lead’s email. We will email the **team lead** the promo code.
+prints a clause → control table and writes `build/controls.json`, `build/openshell-sandbox.yaml`
+and `build/lab.env`.
 
-## Ask for help (GitHub Issues)
+**2. Test** (allow and deny for every policy, the egress proxy, the audit chain, known gaps):
 
-- **Starter / harness bugs:** open an issue on [this repo](https://github.com/agentic-ai-security-biu-2026/starter-ch4-policy-compiler/issues/new)  
-- **Process, paper track, TF, infra:** [hackathon-hub → New issue](https://github.com/agentic-ai-security-biu-2026/hackathon-hub/issues/new/choose)  
-  Labels: `starter-bug` · `challenge-concept` · `grad-paper` · `infra` · `llm-nebius`
+```bash
+pip install pytest && python3 -m pytest      # 65 passed, 4 xfailed (the xfails are documented gaps)
+```
 
-**Org:** [agentic-ai-security-biu-2026](https://github.com/agentic-ai-security-biu-2026) · **Hub:** [hackathon-hub](https://github.com/agentic-ai-security-biu-2026/hackathon-hub)
+**3. Run the harness and the attack demo:**
 
+```bash
+make demo        # docker compose up (compiler, pep, egress, sandbox, lab stub, fhir) + scripted attack
+make audit       # every decision, each denial traced to its English clause
+make down
+```
 
-## Submit
+Podman: `make demo COMPOSE="podman compose"`. The demo pins the gateway clock to Tuesday 22:30 in
+Israel so P1 is reproducible; start with `POLICYC_NOW= make up` for the real clock.
 
-Build privately if you want. By **22 Dec 2026, 23:59** publish a **public** org repo named **`ch4-<team-slug>`**, tag **`submission-v1`**, put team roster + a **demo link** (slides or ≤5–7 min recording) in the README, and complete [SUBMIT.md](SUBMIT.md).
+**4. Ask for one decision offline:**
 
-Full steps: [hub submission guide](https://github.com/agentic-ai-security-biu-2026/hackathon-hub/blob/main/docs/submission.md).
+```bash
+python3 -m policyc check --tool prescribe_medication --args '{"drug": "oxycodone"}' --step-up physician@400
+# -> deny, P2: last physician step-up was 400s ago (limit 300s)
+```
+
+## How it works
+
+```text
+policies/*.md + catalog/*.json ─> policyc compile ─> build/controls.json ─┬─> PEP: /tools/call ─> lab MCP stub / sandbox
+                                    (fails closed)                         └─> egress proxy <── sandbox scripts
+                                                                                 every decision ─> audit/audit.jsonl
+```
+
+| Path | What |
+|---|---|
+| `policyc/compiler.py` | controlled-English grammar → IR, resolved against the catalog |
+| `policyc/ir.py` | artifact format, validation, digests |
+| `policyc/pdp.py` | decision engine: guarded denies, default deny, trusted session facts |
+| `policyc/pep.py` | HTTP gateway: agent, proxy and admin endpoints, forwarding, auditing |
+| `policyc/egress.py` / `sandbox.py` | egress proxy and script runner for P4 |
+| `policyc/audit.py` / `detectors.py` | hash-chained redacted audit log; national ID and card detectors |
+| `catalog/` | tool, field-label, agent and role vocabulary (hospital; bank for the organizers' samples) |
+| `build/` | committed compiler output (a test checks it is current) |
+| `demo/run_demo.py` | the 15-beat attack, doubling as the end-to-end test |
+
+The same compiler also compiles the organizers' banking samples in `policies/sample.md` (A, B, C, D, F)
+and rejects the ones it cannot express (E, G, H) instead of approximating them.
+
+Optional lab services: `docker compose --profile openshell up` starts the lab's OpenShell gateway
+from `../lab` (not needed for the policy path). LLM assistance is not used anywhere; see
+[docs/DESIGN.md](docs/DESIGN.md#8-why-no-llm-in-the-compile-path).
+
+The organizers' challenge guide is kept in [GUIDE.md](GUIDE.md).
 
 ## License
 
-Apache-2.0 — see `LICENSE`.
+Apache-2.0 — see [LICENSE](LICENSE). All data in this repository is synthetic.
