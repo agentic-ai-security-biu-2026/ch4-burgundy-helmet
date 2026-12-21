@@ -137,6 +137,8 @@ def cmd_audit(a: argparse.Namespace) -> int:
                 print(f"       clause ({c['source']['file']}:{c['source']['line']}): \"{c['text']}\"")
         for x in e["exceptions"]:
             print(f"       allowed by exception to {x['control']} via {x['via']}: {json.dumps(x['detail'])}")
+        for agent, labels in e.get("exposes", {}).items():
+            print(f"       {agent} has now seen {', '.join(labels)} data")
     print(f"chain: {'OK' if ok else 'BROKEN'} ({n} entries){'; ' + error if error else ''}")
     return 0 if ok else 2
 

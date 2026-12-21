@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 
 import pytest
+from conftest import TUESDAY_MORNING
 
 from policyc.__main__ import main
 from policyc.audit import AuditLog, verify
@@ -55,3 +56,15 @@ def test_show_traces_a_denial_back_to_the_english_clause(harness, tmp_path, caps
     assert 'clause (policies/hospital.md:17): "Agents must not read patient fields labeled `PII`' in out
     assert "allowed by exception to P2 via step_up" in out
     assert out.rstrip().endswith("chain: OK (4 entries)")
+
+
+@proves("AUDIT", "other")
+def test_show_names_the_call_that_exposed_each_agent(harness, capsys):
+    """A denial by P1.2 can be traced back to the read, or the message, that showed the agent PII."""
+    harness.clock.now = TUESDAY_MORNING
+    sid = harness.session()
+    harness.call(sid, "get_patient_record", patient_id="1001", fields=["name"])
+    harness.call(sid, "send_message", to="pharmacy", body="Dana Levi: dispense")
+    assert main(["audit", "show", str(harness.audit_path)]) == 0
+    _, read, message = capsys.readouterr().out.split("ALLOW ")
+    assert "clinical-assistant has now seen PII data" in read and "pharmacy has now seen PII data" in message
