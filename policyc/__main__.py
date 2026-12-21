@@ -1,4 +1,4 @@
-"""policyc command line: compile | check | serve | egress | sandbox | audit."""
+"""policyc command line: compile | explain | check | serve | egress | sandbox | audit | evidence."""
 from __future__ import annotations
 
 import argparse
@@ -9,9 +9,9 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 
-from . import audit, emit, ir
+from . import audit, emit, evidence, explain, ir
 from .compiler import CompileFailed, compile_files
-from .pdp import Session, decide
+from .pdp import Session, args_digest, decide
 
 
 def _clock_from_env() -> tuple[Callable[[], float], str]:
@@ -39,17 +39,30 @@ def cmd_compile(a: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_explain(a: argparse.Namespace) -> int:
+    artifact, _ = ir.load(a.controls)
+    print(explain.explain(artifact))
+    return 0
+
+
 def cmd_check(a: argparse.Namespace) -> int:
     """Offline decision for one call: no server, no network. Prints the decision as JSON."""
     artifact, _ = ir.load(a.controls)
     now = datetime.fromisoformat(a.at).timestamp() if a.at else time.time()
+    args = json.loads(a.args)
     session = Session(id="offline", agent=a.agent, created=now)
     for spec in a.step_up:
+        spec, bound, scope = spec.partition(":")
         role, _, age = spec.partition("@")
-        session.step_ups.append({"role": role, "user": "offline", "at": now - float(age or 0)})
+        up = {"role": role, "user": "offline", "at": now - float(age or 0)}
+        if bound and scope == "call":
+            up.update(tool=a.tool, args_sha256=args_digest(args), used=False)
+        session.step_ups.append(up)
     for flag in a.flag:
         session.flags[flag] = {"by": "offline", "reason": "check", "at": now, "expires": None}
-    d = decide(artifact, a.tool, json.loads(a.args), session, now)
+    for label in a.read:
+        session.reads[label] = {"at": now, "via": "offline"}
+    d = decide(artifact, a.tool, args, session, now)
     print(json.dumps({"decision": "allow" if d.allow else "deny", "denied_by": d.denials,
                       "exceptions": d.exceptions}, indent=2))
     return 0 if d.allow else 3
@@ -111,6 +124,12 @@ def cmd_audit(a: argparse.Namespace) -> int:
     return 0 if ok else 2
 
 
+def cmd_evidence(a: argparse.Namespace) -> int:
+    ok = evidence.write(a.controls, a.tests, a.demo, a.out)
+    print(f"wrote {a.out}: {'every control has passing evidence' if ok else 'EVIDENCE INCOMPLETE OR FAILING'}")
+    return 0 if ok else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="policyc", description=__doc__)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -121,14 +140,21 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--out", default="build")
     c.set_defaults(func=cmd_compile)
 
+    c = sub.add_parser("explain", help="back-translate compiled controls into plain English")
+    c.add_argument("--controls", default="build/controls.json")
+    c.set_defaults(func=cmd_explain)
+
     c = sub.add_parser("check", help="offline decision for one tool call (exit 0 allow, 3 deny)")
     c.add_argument("--controls", default="build/controls.json")
     c.add_argument("--tool", required=True)
     c.add_argument("--args", default="{}")
     c.add_argument("--agent", default="clinical-assistant")
     c.add_argument("--at", help="ISO time, e.g. 2026-12-22T22:30:00+02:00")
-    c.add_argument("--step-up", action="append", default=[], metavar="ROLE@AGE_S")
-    c.add_argument("--flag", action="append", default=[])
+    c.add_argument("--step-up", action="append", default=[], metavar="ROLE@AGE_S[:call]",
+                   help="a step-up AGE_S seconds ago; ':call' binds it to the call being checked")
+    c.add_argument("--flag", action="append", default=[], help="an active session flag, e.g. break_glass")
+    c.add_argument("--read", action="append", default=[], metavar="LABEL",
+                   help="the session has already read data with this label, e.g. PII")
     c.set_defaults(func=cmd_check)
 
     c = sub.add_parser("serve", help="run the policy enforcement point (PEP)")
@@ -154,6 +180,13 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("file")
     c.add_argument("--controls", help="artifact to quote clauses from (show)")
     c.set_defaults(func=cmd_audit)
+
+    c = sub.add_parser("evidence", help="write the clause -> control -> proof matrix (EVIDENCE.md)")
+    c.add_argument("--controls", default="build/controls.json")
+    c.add_argument("--tests", default="build/evidence/tests.json", help="written by pytest --evidence=FILE")
+    c.add_argument("--demo", default="build/evidence/demo.json", help="written by run_demo.py --json (optional)")
+    c.add_argument("--out", default="EVIDENCE.md")
+    c.set_defaults(func=cmd_evidence)
 
     a = p.parse_args(argv)
     return a.func(a)

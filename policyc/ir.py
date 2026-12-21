@@ -3,7 +3,7 @@
 An artifact is plain JSON:
 
     {
-      "ir_version": 1,
+      "ir_version": 2,
       "source":  {"file": ..., "sha256": ...},   # the English policy document
       "catalog": {"file": ..., "sha256": ...},   # tool / data vocabulary
       "tools":   {name: tool spec},              # catalog subset the PDP needs
@@ -22,18 +22,19 @@ import hashlib
 import json
 from pathlib import Path
 
-IR_VERSION = 1
+IR_VERSION = 2
 
 # condition type -> required keys (besides "type" and "from")
 WHEN = {
     "outside_hours": {"days", "start", "end", "tz"},
-    "reads_any_field": {"label", "fields"},
+    "reads_any_field": {"label", "fields", "hosts"},  # hosts: servers of the same records (whole-record reads)
+    "session_has_read": {"label"},                     # the session already read data with this label
     "sink_in": {"sinks"},
     "content_matches": {"detector"},
     "host_not_in": {"hosts"},
 }
 UNLESS = {
-    "step_up": {"role", "max_age_s"},
+    "step_up": {"role", "max_age_s", "scope"},  # scope: "session" (any call) or "call" (this exact call, once)
     "session_flag": {"flag"},
     "human_approval": set(),
 }
@@ -67,6 +68,8 @@ def _check_conditions(cid: str, conds: object, allowed: dict[str, set[str]], whe
             raise IRError(f"{cid}: {c['type']} is missing {sorted(missing)}")
         if c["type"] == "outside_hours" and not set(c["days"]) <= set(DAYS):
             raise IRError(f"{cid}: bad days {c['days']}")
+        if c["type"] == "step_up" and c["scope"] not in ("session", "call"):
+            raise IRError(f"{cid}: bad step_up scope {c['scope']!r}")
 
 
 def validate(artifact: dict) -> dict:

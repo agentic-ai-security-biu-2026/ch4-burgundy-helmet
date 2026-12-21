@@ -13,6 +13,7 @@
       "kind": "read",
       "resource": "patient",
       "fields_arg": "fields",
+      "served_by": ["fhir.shfela.internal"],
       "fields": {
         "name": ["PII"],
         "national_id": ["PII"],

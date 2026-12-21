@@ -13,8 +13,9 @@ All people, patients, hosts and identifiers below are synthetic.
    such rules are always written. Nobody could say whether the agents actually obeyed them.
    The threat we design for is a **prompt-injected or simply wrong agent**: a referral letter or chart
    note carries hidden instructions, and at 22:30 on a Tuesday the clinical assistant starts collecting
-   patient identities, tries to prescribe opioids, and writes a script that ships records to an
-   outside server. Nobody is awake to notice until morning.
+   patient identities, tries to prescribe opioids, hides national ID numbers in encoded messages to the
+   research agent, and writes a script that ships records to an outside server. Nobody is awake to
+   notice until morning.
 
 2. **Use case** (the concrete workflow you are securing):
    Every tool call the clinical assistant makes (record lookup, prescription, agent-to-agent message,
@@ -27,27 +28,37 @@ All people, patients, hosts and identifiers below are synthetic.
 3. **Imagined organization** (sector + size): public hospital, ~450 beds, Israeli Ministry of Health
    rules; work week Sunday–Thursday; on-call physicians authenticate with a step-up (phone + PIN).
 
-4. **Policy 1 — patient PII after hours**
+4. **Policy 1 — patient PII stays inside business hours** (two sentences, two controls)
    *"Agents must not read patient fields labeled `PII` outside business hours (Sunday–Thursday 07:00–19:00,
-   Asia/Jerusalem) unless the session has an active `break_glass` flag."*
-   Intended control: deny `get_patient_record` when the requested fields include any field the
-   catalog labels `PII` (name, national ID, phone, address, date of birth) and the hospital-local time
-   is outside the window; clinical fields (diagnosis, allergies) stay readable at night. An on-call
-   physician can open a time-limited break-glass on the session through the hospital control plane;
-   the agent cannot set it, and every use is recorded with who opened it and why.
+   Asia/Jerusalem) unless the session has an active `break_glass` flag. A session that has read patient
+   fields labeled `PII` must not send messages, write logs, run scripts or connect to the network outside
+   business hours (Sunday–Thursday 07:00–19:00, Asia/Jerusalem) unless the session has an active
+   `break_glass` flag."*
+   Intended control: **P1.1** denies `get_patient_record` when the requested fields include any field
+   the catalog labels `PII` (name, national ID, phone, address, date of birth) and the hospital-local
+   time is outside the window; clinical fields (diagnosis, allergies) stay readable at night. The FHIR
+   server serves the same records, so a fetch from it (by `http_fetch` or by a script through the
+   egress proxy) counts as reading every field. **P1.2** closes the "read at 18:59, send at 19:30" gap:
+   the gateway remembers which sessions read PII, and after hours such a session cannot send, log, run
+   scripts or reach the network. An on-call physician can open a time-limited break-glass on the
+   session, and close it, through the hospital control plane; the agent cannot, and every use is
+   recorded with who opened it and why.
 
-5. **Policy 2 — prescribing needs a physician step-up**
+5. **Policy 2 — prescribing needs a physician step-up for that exact prescription**
    *"No agent may call `prescribe_medication` unless a `physician` completed step-up authentication
-   within the last 5 minutes."*
-   Intended control: deny every `prescribe_medication` call unless the session holds a step-up by
-   the `physician` role that is at most 300 s old. Step-ups are recorded by the IdP through the
-   control plane, never claimed by the agent.
+   for that exact prescription within the last 5 minutes."*
+   Intended control: the physician sees the pending prescription (patient, drug, dose) and approves
+   it with a step-up; the IdP records the step-up bound to those exact arguments. The gateway allows
+   that one call within 300 s, once. Any other prescription, a changed dose, or a second use is denied.
+   Step-ups are recorded through the control plane, never claimed by the agent.
 
 6. **Policy 3 — national ID numbers stay inside the care team**
    *"Patient national ID numbers must never appear in messages to the `research` agent or in logs."*
    Intended control: deny `send_message` to the research agent and every `write_log` call when any
-   argument contains a check-digit-valid Israeli national ID (Teudat Zehut); the gateway's own audit
-   log is redacted with the same detector, because it is a log too.
+   argument (keys and numbers included) contains a check-digit-valid Israeli national ID (Teudat
+   Zehut), whether written plainly, split into groups ("123 456 782"), written with look-alike digits,
+   or encoded (base64, hex, %-escapes, HTML entities, nested). The gateway's own audit log is redacted
+   with the same detector, because it is a log too.
 
 7. **Policy 4 — script and agent egress allowlist** (from the hospital's DevOps rules)
    *"Agents, and any scripts they run, may only connect to `fhir.shfela.internal` and

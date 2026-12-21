@@ -7,6 +7,10 @@ The compiler accepts a small controlled-English grammar (see docs/DESIGN.md):
     <subject> may only connect to <hosts>; all other network egress is denied
     <tools> require <approval> before execution
 
+where a subject may also be "A session that has read <data>" (a condition on
+what the session has already read), and a predicate may be a list of actions
+such as "send messages, write logs, run scripts or connect to the network".
+
 Predicates are resolved against a catalog (tools, data labels, agents, roles),
 so a policy that names a tool or label the system does not have is a compile
 error instead of a control that silently never matches. Every phrase that
@@ -62,15 +66,24 @@ def parse_document(md: str) -> list[dict]:
         elif line.startswith("#"):
             current = None
         elif current is not None and line.strip():
-            current.setdefault("text_line", lineno)
-            current["parts"].append(line.strip())
+            current["parts"].append((lineno, line.strip()))
     clauses = []
     for p in policies:
-        sentences = [s for s in _SENTENCE_END.split(" ".join(p["parts"])) if s.strip()]
-        for i, sentence in enumerate(sentences, 1):
+        text, starts = "", []  # starts: (offset in text, source line) for every source line
+        for lineno, part in p["parts"]:
+            text += (" " if text else "")
+            starts.append((len(text), lineno))
+            text += part
+        sentences, offset = [], 0
+        for s in _SENTENCE_END.split(text):
+            offset = text.index(s, offset)
+            if s.strip():
+                line = max((ln for off, ln in starts if off <= offset), default=p["line"])
+                sentences.append((s, line))
+            offset += len(s)
+        for i, (sentence, line) in enumerate(sentences, 1):
             cid = p["id"] if len(sentences) == 1 else f"{p['id']}.{i}"
-            clauses.append({"id": cid, "title": p["title"], "text": sentence,
-                            "line": p.get("text_line", p["line"])})
+            clauses.append({"id": cid, "title": p["title"], "text": sentence, "line": line})
     return clauses
 
 
@@ -105,9 +118,22 @@ _EXTERNAL = re.compile(r"external (?:\(non-allowlisted\) )?(?:apis|services|host
 _LABELED = re.compile(r"(?:(?:patient|customer|any|all) )?fields labeled `(?P<label>[\w-]+)`", re.I)
 _TO_AGENT = re.compile(r"(?:in )?(?:messages?|chats?) (?:sent )?to the `(?P<agent>[\w-]+)` agent", re.I)
 _MUTATES = re.compile(r"any tool that (?:mutates|modifies|changes|writes) (?P<res>\w+) records", re.I)
+_BOUND = (r"for (?:that|this|the same) (?:exact |specific |same )?"
+          r"(?:call|prescription|request|action|order|transfer|operation)")
 _STEP_UP = re.compile(
     r"(?:the session|(?:a|an) `(?P<role>[\w-]+)`) (?:has )?completed (?:a )?step-up authentication "
-    r"within the last (?P<n>\d+) (?P<unit>second|minute|hour)s?", re.I)
+    rf"(?:(?P<bound1>{_BOUND}) )?within the last (?P<n>\d+) (?P<unit>second|minute|hour)s?(?: (?P<bound2>{_BOUND}))?",
+    re.I)
+_SESSION_READ = re.compile(
+    r"(?:a|any|the|every) session that has (?:already )?(?:read|accessed|viewed) (?P<obj>.+)", re.I)
+_ACTIONS = (
+    (re.compile(r"send (?:any )?messages?", re.I), "message"),
+    (re.compile(r"write (?:to )?(?:any )?logs?", re.I), "log"),
+    (re.compile(r"run (?:any )?(?:scripts?|code)", re.I), "exec"),
+    (re.compile(r"connect to (?:the |any )?network|make (?:any )?network (?:calls|requests|connections)", re.I),
+     "network"),
+)
+_LIST_SPLIT = re.compile(r"\s*,\s*(?:or |and )?|\s+or\s+|\s+and\s+")
 _FLAG = re.compile(r"the session has an active `(?P<flag>[\w-]+)` flag", re.I)
 _APPROVAL_FLAG = re.compile(r"an? explicit approval flag on the session", re.I)
 _HUMAN_APPROVAL = re.compile(r"an? (?:explicit )?human approval(?: token)?(?: on the session)?", re.I)
@@ -179,6 +205,10 @@ class _Clause:
             self.hours(m["win"], m.group(0).strip())
             pred = pred[:m.start()] + pred[m.end():]
         pred = pred.strip()
+        if m := _SESSION_READ.fullmatch(subj.strip()):
+            label, _, _ = self.labeled(m["obj"])
+            self.when.insert(0, {"type": "session_has_read", "label": label, "from": subj.strip()})
+            subj = "agents"  # the condition is on the session, whichever agent holds it
         if m := _CALL.fullmatch(pred):
             tools = self.call_target(m["obj"])
             agents = self.subject(subj)
@@ -188,8 +218,11 @@ class _Clause:
         elif m := _APPEAR.fullmatch(pred):
             tools = self.flow_target(subj, m["sinks"])
             agents = ["*"]
+        elif (tools := self.actions(pred)) is not None:
+            agents = self.subject(subj)
         else:
-            raise self.fail(f"cannot interpret action {pred!r} (expected call/read/appear in)")
+            raise self.fail(f"cannot interpret action {pred!r} (expected call/read/appear in, or a list of "
+                            "actions such as 'send messages, write logs, run scripts or connect to the network')")
         self.match_from = self.match_from or pred
         if exc is not None:
             self.exception(exc)
@@ -257,10 +290,11 @@ class _Clause:
             return self.kind("network")
         raise self.fail(f"cannot interpret call target {obj!r}")
 
-    def read_target(self, obj: str) -> list[str]:
-        m = _LABELED.fullmatch(obj)
+    def labeled(self, obj: str) -> tuple[str, list[str], list[str]]:
+        """Resolve "fields labeled `L`" to (label, read tools, fields) or fail."""
+        m = _LABELED.fullmatch(obj.strip())
         if not m:
-            raise self.fail(f"cannot interpret read target {obj!r} (expected 'fields labeled `LABEL`')")
+            raise self.fail(f"cannot interpret data {obj!r} (expected 'fields labeled `LABEL`')")
         label = m["label"]
         tools, fields = [], set()
         for name, spec in self.tools.items():
@@ -270,8 +304,29 @@ class _Clause:
                 fields |= hits
         if not tools:
             raise self.fail(f"no catalog field is labeled {label!r}")
-        self.when.append({"type": "reads_any_field", "label": label, "fields": sorted(fields), "from": obj})
-        return tools
+        return label, tools, sorted(fields)
+
+    def read_target(self, obj: str) -> list[str]:
+        label, tools, fields = self.labeled(obj)
+        hosts = sorted({h for t in tools for h in self.tools[t].get("served_by", [])})
+        if hosts:
+            # the same records are also served over plain HTTP: reaching those hosts is a read too
+            tools = tools + self.kind("network")
+            self.assumptions.append(f"{', '.join(hosts)} serve(s) the same records over HTTP; any connection "
+                                    "to them counts as reading every field")
+        self.when.append({"type": "reads_any_field", "label": label, "fields": fields, "hosts": hosts, "from": obj})
+        return sorted(set(tools))
+
+    def actions(self, pred: str) -> list[str] | None:
+        """'send messages, write logs, run scripts or connect to the network' -> tools of those kinds."""
+        items = [i for i in _LIST_SPLIT.split(pred) if i]
+        kinds = [next((k for rx, k in _ACTIONS if rx.fullmatch(i)), None) for i in items]
+        if not any(kinds):
+            return None
+        if None in kinds:
+            raise self.fail(f"cannot interpret action {items[kinds.index(None)]!r} in {pred!r}")
+        self.match_from = pred
+        return sorted({t for k in kinds for t in self.kind(k)})
 
     def flow_target(self, subj: str, sinks_text: str) -> list[str]:
         detector = detector_for_phrase(subj)
@@ -332,7 +387,7 @@ class _Clause:
         if role and role not in self.catalog.get("roles", []):
             raise self.fail(f"unknown role {role!r}")
         return {"type": "step_up", "role": role, "max_age_s": int(m["n"]) * _UNIT_S[m["unit"].lower()],
-                "from": m.group(0)}
+                "scope": "call" if (m["bound1"] or m["bound2"]) else "session", "from": m.group(0)}
 
     def exception(self, exc: str) -> None:
         exc = exc.strip()

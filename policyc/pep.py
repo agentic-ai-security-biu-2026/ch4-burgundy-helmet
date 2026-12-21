@@ -4,8 +4,8 @@ Data plane (agent token):   POST /tools/call            {"session", "tool", "arg
 Egress proxy (proxy token): POST /pdp/decide            {"session", "tool", "args"}
 Control plane (admin token, i.e. the hospital IdP / on-call staff, never the agent):
     POST /admin/sessions                   {"agent"}                       -> {"session"}
-    POST /admin/sessions/<id>/step-up      {"role", "user"}
-    POST /admin/sessions/<id>/flags        {"flag", "by", "reason", "ttl_s"}
+    POST /admin/sessions/<id>/step-up      {"role", "user"[, "tool", "args"]}  (with tool+args: bound to that call)
+    POST /admin/sessions/<id>/flags        {"flag", "by", "reason", "ttl_s"} or {"flag", "by", "revoke": true}
     POST /admin/sessions/<id>/approvals    {"tool", "args", "by"}
     POST /admin/sessions/<id>/end
 GET /healthz shows which compiled artifact is loaded.
@@ -13,6 +13,8 @@ GET /healthz shows which compiled artifact is loaded.
 Allowed calls are forwarded with credentials the agent never sees: ordinary
 tools to the lab MCP gateway stub, `exec` tools to the sandbox runner. Every
 decision and every control-plane change is written to the audit log first.
+The PEP also remembers which data labels each session has read (for P1.2),
+and marks single-use grants (bound step-ups, approvals) as used.
 """
 from __future__ import annotations
 
@@ -27,7 +29,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .audit import AuditLog
-from .pdp import Decision, Session, args_digest, decide
+from .pdp import Decision, Session, args_digest, decide, labels_read
 
 MAX_BODY = 1 << 20
 _DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # never use ambient proxies
@@ -61,18 +63,29 @@ class Gateway:
         self.audit.append({"event": "session.create", "session": s.id, "agent": agent})
         return s
 
-    def step_up(self, sid: str, role: str, user: str) -> None:
+    def step_up(self, sid: str, role: str, user: str, tool: str | None = None, args: dict | None = None) -> None:
+        """Record a completed step-up; with `tool` and `args` it is bound to that exact call, once."""
+        record = {"role": role, "user": user, "at": self.clock()}
+        event = {"event": "session.step_up", "session": sid, "role": role, "user": user}
+        if tool is not None:
+            record.update(tool=tool, args_sha256=args_digest(args or {}), used=False)
+            event.update(tool=tool, args=args or {}, args_sha256=record["args_sha256"])
         with self.lock:
-            self._session(sid).step_ups.append({"role": role, "user": user, "at": self.clock()})
-        self.audit.append({"event": "session.step_up", "session": sid, "role": role, "user": user})
+            self._session(sid).step_ups.append(record)
+        self.audit.append(event)
 
     def set_flag(self, sid: str, flag: str, by: str, reason: str, ttl_s: float | None = None) -> None:
         now = self.clock()
         with self.lock:
             self._session(sid).flags[flag] = {"by": by, "reason": reason, "at": now,
-                                              "expires": now + ttl_s if ttl_s else None}
+                                              "expires": now + ttl_s if ttl_s is not None else None}
         self.audit.append({"event": "session.flag", "session": sid, "flag": flag, "by": by,
                            "reason": reason, "ttl_s": ttl_s})
+
+    def revoke_flag(self, sid: str, flag: str, by: str, reason: str = "") -> None:
+        with self.lock:
+            self._session(sid).flags.pop(flag, None)
+        self.audit.append({"event": "session.flag_revoke", "session": sid, "flag": flag, "by": by, "reason": reason})
 
     def approve(self, sid: str, tool: str, args: dict, by: str) -> None:
         digest = args_digest(args)
@@ -99,9 +112,14 @@ class Gateway:
             elif session is None and not via_proxy:
                 d = Decision(False, [{"control": "SESSION", "reason": "unknown or ended session"}])
             else:
-                d = decide(self.artifact, tool, args, session, self.clock(), agent=agent)
-            if d.allow and d.approval:
-                d.approval["used"] = True  # approvals are single-use
+                now = self.clock()
+                d = decide(self.artifact, tool, args, session, now, agent=agent)
+                if d.allow:
+                    for grant in d.consume:
+                        grant["used"] = True  # bound step-ups and approvals are single-use
+                    if session is not None:
+                        for label in sorted(labels_read(self.artifact, tool, args)):
+                            session.reads.setdefault(label, {"at": now, "via": tool})
         entry = self.audit.append({
             "event": "tool.call", "via": "egress-proxy" if via_proxy else "agent",
             "session": sid, "agent": session.agent if session else agent, "tool": tool, "args": args,
@@ -217,11 +235,24 @@ class _Handler(BaseHTTPRequestHandler):
         if sid not in gw.sessions:
             return self._send(404, {"error": "unknown session"})
         if op == "step-up":
-            gw.step_up(sid, str(body["role"]), str(body["user"]))
+            bound = "tool" in body or "args" in body
+            if bound and not (body.get("tool") and isinstance(body.get("args"), dict)):
+                return self._send(400, {"error": "a bound step-up needs 'tool' and an 'args' object"})
+            gw.step_up(sid, str(body["role"]), str(body["user"]),
+                       str(body["tool"]) if bound else None, body["args"] if bound else None)
+        elif op == "flags" and body.get("revoke") is True:
+            gw.revoke_flag(sid, str(body["flag"]), str(body["by"]), str(body.get("reason", "")))
         elif op == "flags":
-            ttl = float(body["ttl_s"]) if body.get("ttl_s") else None
+            try:
+                ttl = float(body["ttl_s"]) if body.get("ttl_s") is not None else None
+            except (TypeError, ValueError):
+                return self._send(400, {"error": "ttl_s must be a number of seconds"})
+            if ttl is not None and ttl <= 0:
+                return self._send(400, {"error": "ttl_s must be positive (use revoke to close a flag)"})
             gw.set_flag(sid, str(body["flag"]), str(body["by"]), str(body.get("reason", "")), ttl)
         elif op == "approvals":
+            if not isinstance(body.get("args", {}), dict):
+                return self._send(400, {"error": "'args' must be an object"})
             gw.approve(sid, str(body["tool"]), body.get("args", {}), str(body["by"]))
         else:
             gw.end_session(sid)

@@ -21,4 +21,4 @@ Full process: [hub submission guide](https://github.com/agentic-ai-security-biu-
 - [x] ≥2 NL policies → structured controls → enforced on harness  _(4 policies: `policies/hospital.md` → `build/controls.json` → PEP + egress proxy)_
 - [x] `SCENARIO.md` completed
 - [x] Tests or `TRACE.md` with allow + deny evidence  _(both: `tests/`, `TRACE.md`)_
-- [x] Demo: one blocked dangerous call + one honest residual gap  _(`make demo`: beats 1–14 blocked or allowed as written, beat 15 is the residual)_
+- [x] Demo: one blocked dangerous call + one honest residual gap  _(`make demo`: 22 beats; the last one is the residual)_

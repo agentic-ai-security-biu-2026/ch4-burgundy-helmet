@@ -1,6 +1,12 @@
-"""Shared fixtures: a freshly compiled artifact and a live PEP on a random port."""
+"""Shared fixtures (a freshly compiled artifact, a live PEP on a random port) and the evidence recorder.
+
+`pytest --evidence=FILE` writes every test's outcome together with what it proves
+(`@pytest.mark.proves(<control>, <kind>)`) to FILE; `policyc evidence` turns that
+into EVIDENCE.md, the clause -> control -> proof matrix.
+"""
 from __future__ import annotations
 
+import inspect
 import json
 import threading
 import urllib.error
@@ -21,6 +27,66 @@ TUESDAY_MORNING = datetime.fromisoformat("2026-12-22T10:30:00+02:00").timestamp(
 VALID_ID = "123456782"  # synthetic, passes the Teudat Zehut check digit
 TOKENS = {"agent": "agent-tok", "admin": "admin-tok", "proxy": "proxy-tok"}
 _DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+EVIDENCE_KINDS = ("translation", "deny", "allow", "gap", "other")
+
+
+# --- evidence recorder ------------------------------------------------------------
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption("--evidence", metavar="FILE", help="write test outcomes and their proves() marks as JSON")
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    config.addinivalue_line("markers", "proves(control, kind): evidence that a control is translated "
+                                       "(translation), blocks a violation (deny), lets a legitimate call through "
+                                       "(allow), or has a pinned residual gap (gap)")
+    config._evidence = {}  # nodeid -> record
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    for item in items:
+        for mark in item.iter_markers("proves"):
+            control, kind = mark.args
+            assert kind in EVIDENCE_KINDS, f"{item.nodeid}: unknown evidence kind {kind!r}"
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo):
+    report = (yield).get_result()
+    if not item.config.getoption("--evidence"):
+        return
+    rec = item.config._evidence.get(item.nodeid)
+    if rec is None:
+        func = getattr(item, "function", None)
+        xfail = item.get_closest_marker("xfail")
+        rec = item.config._evidence[item.nodeid] = {
+            "id": item.nodeid, "file": item.location[0], "line": (item.location[1] or 0) + 1,
+            "doc": ((inspect.getdoc(func) if func else "") or "").split("\n", 1)[0], "outcome": "passed",
+            "proves": [list(m.args) for m in item.iter_markers("proves")],
+            "xfail_reason": xfail.kwargs.get("reason") if xfail else None,
+        }
+    if hasattr(report, "wasxfail"):
+        rec["outcome"] = "xfailed" if report.skipped else "xpassed"
+    elif report.failed:
+        rec["outcome"] = "failed"  # includes a strict xfail that unexpectedly passed
+    elif report.skipped:
+        rec["outcome"] = "skipped"
+
+
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    path = session.config.getoption("--evidence")
+    if not path:
+        return
+    tests = list(session.config._evidence.values())
+    summary: dict[str, int] = {}
+    for t in tests:
+        summary[t["outcome"]] = summary.get(t["outcome"], 0) + 1
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps({"summary": summary, "tests": tests}, indent=1) + "\n", encoding="utf-8")
+
+
+# --- fixtures -------------------------------------------------------------------------
 
 
 class FakeClock:

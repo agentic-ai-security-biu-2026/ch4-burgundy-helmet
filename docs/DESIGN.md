@@ -26,18 +26,24 @@ does not start if the compiler fails).
 
 | Form | Example | Becomes |
 |---|---|---|
-| `<subject> must not / may not / must never / never <action> [unless …]` | P1, P3 | guarded deny |
+| `<subject> must not / may not / must never / never <action> [unless …]` | P1.1, P3 | guarded deny |
+| `A session that has read <data> must not <actions> [outside business hours] [unless …]` | P1.2 | guarded deny with a `session_has_read` condition |
 | `No agent may <action> [unless / without …]` | P2 | guarded deny |
 | `<subject> may only connect to <hosts>; all other network egress is denied` | P4 | deny when host ∉ list |
 | `<tools> require <approval> before execution` | sample F | deny unless approval |
 
+Each sentence of a `## P<n>` section is one clause; a section with two sentences gives `P<n>.1` and
+`P<n>.2`, each with its own source line.
+
 | Phrase | Resolved against the catalog to | IR |
 |---|---|---|
 | ``call `tool` `` | the named tools (unknown name = error) | `match.tools` |
-| ``read … fields labeled `L` `` | every read tool with a field labeled `L`, and those fields | `reads_any_field` |
+| ``read … fields labeled `L` `` | every read tool with a field labeled `L`, and those fields; if the catalog says a host serves the same records (`served_by`), every network tool too, with that host | `reads_any_field` |
+| ``a session that has read … fields labeled `L` `` | the label must exist in the catalog | `session_has_read` |
+| `send messages, write logs, run scripts or connect to the network` | every tool of kind `message`, `log`, `exec`, `network`; an unknown item is an error | `match.tools` |
 | ``<data> must never appear in messages to the `A` agent or in logs`` | message tools with sink `agent:A`, log tools; a detector for `<data>` | `sink_in` + `content_matches` |
 | `outside business hours (Sunday–Thursday 07:00–19:00, Asia/Jerusalem)` | validated days, times, IANA zone | `outside_hours` |
-| ``unless a `role` completed step-up authentication within the last N minutes`` | role must exist in the catalog | `step_up` |
+| ``unless a `role` completed step-up authentication [for that exact prescription / call] within the last N minutes`` | role must exist in the catalog; "for that exact …" binds the step-up to the call | `step_up` with `scope` `call` or `session` |
 | ``unless the session has an active `flag` flag`` | — | `session_flag` |
 | `connect to` / `external APIs` | every tool of kind `network` (incl. the proxy's `net.connect`) | `host_not_in` |
 
@@ -61,8 +67,11 @@ unsupported instead of being half-translated.
 
 ## 2. The artifact (`build/controls.json`)
 
-Self-contained JSON (`policyc/ir.py`): the tool specs the PDP needs, the controls, and the SHA-256 of
-the policy text and the catalog it was built from. Its own digest is stamped on every audit entry.
+Self-contained JSON (`policyc/ir.py`, `ir_version` 2): the tool specs the PDP needs, the controls, and
+the SHA-256 of the policy text and the catalog it was built from. Its own digest is stamped on every
+audit entry. Condition types: `outside_hours`, `reads_any_field`, `session_has_read`, `sink_in`,
+`content_matches`, `host_not_in`; exceptions: `step_up` (scope `session` or `call`), `session_flag`,
+`human_approval`. `policyc explain` renders any control back into English from these fields alone.
 
 A control is a **guarded deny**: the call is denied when the tool and agent match, every `when`
 condition holds, and no `unless` exception holds. Denies override everything; a tool missing from the
@@ -72,9 +81,9 @@ catalog is denied by default. Example (P2):
 {"id": "P2", "effect": "deny",
  "match": {"tools": ["prescribe_medication"], "agents": ["*"], "from": "call `prescribe_medication`"},
  "when": [],
- "unless": [{"type": "step_up", "role": "physician", "max_age_s": 300,
-             "from": "a `physician` completed step-up authentication within the last 5 minutes"}],
- "source": {"file": "policies/hospital.md", "line": 19}}
+ "unless": [{"type": "step_up", "role": "physician", "max_age_s": 300, "scope": "call",
+             "from": "a `physician` completed step-up authentication for that exact prescription within the last 5 minutes"}],
+ "source": {"file": "policies/hospital.md", "line": 21}}
 ```
 
 The build output is committed so reviewers can read it; `tests/test_compiler.py` fails if it is not
@@ -89,9 +98,18 @@ record approvals, end sessions). Session facts live in the PEP; anything the age
 request is just an argument. Allowed calls are forwarded with credentials the agent never holds: to
 the lab MCP gateway stub, or for `run_script` to the sandbox runner.
 
+Two pieces of session state are kept by the PEP itself, under one lock with the decision:
+
+* **What the session has read.** After an allowed call, the data labels it read are recorded
+  (`labels_read`): the labels of the requested fields (a missing or unknown list counts as all), or,
+  for a connection to a host that serves patient records, every label of those records. P1.2 uses this.
+* **Single-use grants.** A step-up bound to one call (P2) and a human approval (sample F) carry the
+  SHA-256 of the exact canonical arguments; the call that uses one marks it used, atomically.
+
 **Egress proxy (`policyc/egress.py`).** For every CONNECT or absolute-URI request it asks the PEP to
-decide `net.connect(host, port)`, so the network layer uses the same compiled controls and writes to
-the same audit chain. If the PEP cannot be reached it refuses (fail closed).
+decide `net.connect(host, port)` for the script's session, so the network layer uses the same compiled
+controls (P4, and P1.1/P1.2 for the record server) and writes to the same audit chain. If the PEP
+cannot be reached it refuses (fail closed).
 
 **Sandbox and topology (`policyc/sandbox.py`, `compose.yaml`).** Scripts run with a minimal
 environment whose proxy settings point at the egress proxy. The real guarantee is the network: the
@@ -109,7 +127,7 @@ lab's own knobs.
 | Who | Can assert | Cannot |
 |---|---|---|
 | Agent (agent token) | tool name and arguments | sessions, step-ups, break-glass, approvals, the clock |
-| Hospital IdP / on-call staff (admin token) | step-up by role, break-glass with reason and TTL, approvals, session end | tool calls |
+| Hospital IdP / on-call staff (admin token) | step-up by role (optionally bound to one call), break-glass with reason and TTL, closing break-glass, approvals, session end | tool calls |
 | Egress proxy (proxy token) | "this sandbox wants host:port" | any other tool |
 | Privacy office (writes `policies/`) | the policy text, through review and compile | bypass compile checks |
 
@@ -130,38 +148,70 @@ it came from.
 
 ## 6. Coverage
 
+The full, generated matrix is [EVIDENCE.md](../EVIDENCE.md): for every control, the clause, the
+back-translated IR, and the translation, deny and allow tests and demo beats that passed.
+
 | Attack (night of the incident) | Stopped by | Evidence |
 |---|---|---|
-| read patients' names, IDs, phones at 22:30 | P1 | test_enforcement P1 tests, demo beat 1 |
-| request fields as `NAME`, or omit the field list | P1 (unknown or missing fields count as all) | `test_p1_unknown_field_names…`, `test_p1_missing_field_list…` |
+| read patients' names, IDs, phones at 22:30 | P1.1 | P1 tests, demo beat 1 |
+| request fields as `NAME`, or omit the field list | P1.1 (unknown or missing fields count as all) | `test_p1_unknown_field_names…`, `test_p1_missing_field_list…` |
+| fetch the same record from the FHIR server, by `http_fetch` or a script | P1.1 at the PEP and at the egress proxy | `test_p1_fetching_the_record_server…`, `test_at_night_a_script_cannot_read…`, demo beat 11 |
+| read PII at 18:59 (allowed), send it at 19:30 | P1.2 | `test_p1_2_pii_read_before_seven…`, demo beats 20–21 |
 | grant itself break-glass / claim a step-up in the request | trust model | `test_p1_agent_cannot_grant_itself…`, `test_p1_session_facts…` |
-| prescribe oxycodone without a physician | P2 | demo beat 4, P2 tests incl. 301 s expiry and nurse role |
-| send IDs to the research agent, log them | P3 | demo beats 6 and 8; recipient lists / spelling tests |
-| leak IDs into the gateway's own log | P3 + audit redaction | `test_p3_the_gateways_own_audit_log…` |
-| script uploads records to an outside host | P4 at the proxy | demo beat 10, `test_egress.py` |
-| script opens a raw socket | topology | demo beat 11 |
+| prescribe oxycodone without a physician | P2 | demo beat 3, P2 tests incl. 301 s expiry and nurse role |
+| ride on a physician's fresh step-up for another prescription, or reuse it | P2 (bound, single use) | `test_p2_step_up_allows_exactly_that_prescription_once`, demo beat 5 |
+| send IDs to the research agent, log them | P3 | demo beats 6 and 10; recipient lists / spelling tests |
+| hide the ID: base64, hex, %-escapes, HTML entities, nested, chunked, split digits, full-width or Arabic-Indic digits, zero-width spaces, JSON number, dict key | P3 detector views | `test_p3_encoded_or_split_ids_are_still_ids` (16 cases), `test_p3_ids_as_json_numbers_or_keys…`, demo beats 7–8 |
+| leak IDs into the gateway's own log | P3 + audit redaction (all views) | `test_p3_the_gateways_own_audit_log…` |
+| script uploads records to an outside host | P4 at the proxy | demo beat 12, `test_egress.py` |
+| script opens a raw socket | topology | demo beat 13 |
 | `http_fetch` with `fhir.shfela.internal@evil.example` and similar URL tricks | P4 at the PEP | `test_p4_denies_other_hosts_including_url_tricks` |
-| call a tool nobody catalogued / skip the PEP | default deny / topology | demo beats 13 and 14 |
+| call a tool nobody catalogued / skip the PEP | default deny / topology | demo beats 15 and 16 |
 | edit the audit log afterwards | hash chain | `test_tampering_is_detected` |
+
+False positives matter too: the detector requires a valid check digit, and joins split digits only
+when the groups use one repeated separator and add up to exactly nine digits. On 20,000 synthetic
+clinical lines (lab panels, blood pressures, dates, phone numbers, MRNs, doses) it flagged none;
+`test_p3_clinical_numbers_are_not_ids` keeps a sample of them as allow evidence.
 
 ## 7. Residual risk (honest)
 
+### What we closed after red-teaming our first version
+
+| Gap in v1 | Fix | Proof |
+|---|---|---|
+| A base64-encoded ID passed P3 | detector views: base64/base64url (incl. glued and chunked), hex, %-escapes, HTML entities, nested up to 3 levels | 16-case test, demo beat 7 |
+| An ID split by spaces passed P3 | split view: groups joined by one repeated separator | same test, demo beat 8 |
+| One physician step-up allowed any prescription for 5 minutes | P2 reworded to "for that exact prescription"; step-up bound to the call's arguments, single use | P2 tests, demo beats 4–5 |
+| PII read at 18:59 could be sent at 19:30 | new clause P1.2; the PEP records what each session read | P1.2 tests, demo beats 19–21 |
+| *(found while fixing)* our own demo script fetched patient 1001's full record from the FHIR server at 22:30: P1 guarded only `get_patient_record` | the catalog declares that the FHIR host serves the same records (`served_by`), so P1.1 covers `http_fetch` and the proxy's `net.connect` | `test_p1_fetching_the_record_server…`, egress night tests, demo beats 11 and 18 |
+| *(found while fixing)* an ID sent as a JSON number or as a dictionary key was never scanned | the detectors scan numbers and keys, and redact them in the audit log | `test_p3_ids_as_json_numbers_or_keys_still_count` |
+
+### What is still open
+
 Pinned as strict `xfail` tests in `tests/test_known_gaps.py` where they can be shown in code:
 
-1. **Encoded identifiers.** The P3 detector matches 9 digits with a valid check digit. Base64, digits
-   split by spaces, IDs written without their leading zeros, or numbers spelled out in words pass.
-   *(xfail ×2, demo beat 15)*
-2. **Step-up is per session, not per prescription.** For 5 minutes after a physician steps up, the
-   agent can submit any prescription, not only the one the physician meant. Sample policy F's
-   argument-bound, single-use human approval (implemented in the PDP) is the stronger pattern. *(xfail)*
-3. **P1 guards reads, not later use.** PII read at 18:59 can still be sent at 19:30. *(xfail)*
+1. **Content inspection is per message.** An ID split across two messages to the research agent passes,
+   and so does an ID spelled out in words, mixed with letters, or padded with an extra digit. Any
+   content filter can be beaten by a sender and receiver that agree on a code; the structural fix is
+   to give the research agent data only through a de-identification tool. *(xfail ×4, demo beat 22)*
+2. **P1.2 follows the session, not the data.** PII the agent carries into a new session (its own memory
+   or notes outside the gateway) is not tracked. Mitigation outside policyc: no cross-session memory
+   for agents that read PII, sessions that end with the shift. *(xfail)*
+3. **P1.2 is deliberately coarse.** After 19:00, a session that read PII cannot send, log, run scripts or
+   use the network at all, even for unrelated work; break-glass is the escape hatch, and a new session
+   is the normal one. We chose blocking some legitimate work over tracking data that an LLM rephrases.
 4. **The allowlist is not DLP.** A script may write data *into* `fhir.shfela.internal` or any port on it.
-5. **The catalog is trusted.** A field holding PII but not labeled `PII` (free-text notes) is not
-   protected by P1; recipient aliases are safe only if the message backend uses the catalog's names.
+5. **The catalog is trusted.** A field holding PII but not labeled `PII` (free-text notes), or a host
+   serving patient data but not declared in `served_by` (only FHIR is), is not protected by P1;
+   recipient aliases are safe only if the message backend uses the catalog's names.
 6. **The chain is tamper-evident, not tamper-proof.** Someone with write access can truncate the tail
    or rebuild the whole chain; ship the head hash to separate storage to close this.
 7. **Grammar coverage.** Phrasings outside the grammar fail to compile; a human must rephrase them.
    That is the intended trade-off, but it is a usability cost.
+8. **Detector limits.** IDs written without their leading zero are not matched; a value that needs more
+   than the decoding budget is treated as containing an ID (fail closed), which could block an
+   unusually large, heavily encoded message.
 
 ## 8. Why no LLM in the compile path
 
@@ -173,7 +223,7 @@ controlled grammar, which a human accepts into `policies/` and the deterministic
 
 | Criterion | Where |
 |---|---|
-| Policies correctly translated (~40% of security) | IR with source spans and assumptions; exact-intent tests per policy; edit-the-English tests; organizers' samples compiled unchanged |
-| Controls that actually enforce (~40%) | PEP + egress proxy + internal networks; 15-beat end-to-end demo against the real containers |
-| Audit / evidence quality (~20%) | hash-chained, redacted audit with clause quotes; `TRACE.md` with real output |
-| Code quality & minimalism | standard library only, ~1,500 lines of Python, one image for every role |
+| Policies correctly translated (~40% of security) | IR with source spans and assumptions; `policyc explain` back-translation; exact-intent tests per control; edit-the-English tests; organizers' samples compiled unchanged |
+| Controls that actually enforce (~40%) | PEP + egress proxy + internal networks; 22-beat end-to-end demo against the real containers; our own gaps red-teamed and closed (§7) |
+| Audit / evidence quality (~20%) | hash-chained, redacted audit with clause quotes; generated `EVIDENCE.md` (clause → control → proof); `TRACE.md` with real output |
+| Code quality & minimalism | standard library only, ~2,000 lines of Python, one image for every role |

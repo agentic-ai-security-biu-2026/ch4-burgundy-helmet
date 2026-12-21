@@ -1,5 +1,8 @@
 # TRACE — Challenge#4 (team burgundy helmet)
 
+> Recorded on the first version (`ad0ffc5`). The policies, controls and demo have changed since; the
+> current results are in [EVIDENCE.md](EVIDENCE.md), and this file is re-recorded with the final version.
+
 Real output, pasted unedited except where `…` marks a cut. The same cases are automated in `tests/`
 (65 tests plus 4 strict xfails for known gaps) and in the end-to-end demo (`make e2e`).
 

@@ -11,3 +11,6 @@ compiled/
 # Organizer-only
 host-notes/
 .pytest_cache/
+
+# Generated evidence inputs (EVIDENCE.md is committed)
+build/evidence/
