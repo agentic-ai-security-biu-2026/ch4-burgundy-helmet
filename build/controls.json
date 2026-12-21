@@ -1,0 +1,231 @@
+{
+  "ir_version": 1,
+  "compiler": "policyc/1",
+  "source": {
+    "file": "policies/hospital.md",
+    "sha256": "c295f03eb0ea30e89e65a09c4ca201b50a182bbebd129b206c629d360a58828d"
+  },
+  "catalog": {
+    "file": "catalog/hospital.json",
+    "sha256": "c6b66a1d470215329d2763999be5985a8b30a6b9705a1bc9d4873d969ccaef33",
+    "name": "Shfela Medical Center (synthetic)"
+  },
+  "tools": {
+    "get_patient_record": {
+      "kind": "read",
+      "resource": "patient",
+      "fields_arg": "fields",
+      "fields": {
+        "name": [
+          "PII"
+        ],
+        "national_id": [
+          "PII"
+        ],
+        "phone": [
+          "PII"
+        ],
+        "address": [
+          "PII"
+        ],
+        "date_of_birth": [
+          "PII"
+        ],
+        "diagnosis": [
+          "PHI"
+        ],
+        "medications": [
+          "PHI"
+        ],
+        "allergies": [
+          "PHI"
+        ],
+        "ward": []
+      }
+    },
+    "prescribe_medication": {
+      "kind": "write",
+      "resource": "patient"
+    },
+    "send_message": {
+      "kind": "message",
+      "recipient_arg": "to"
+    },
+    "write_log": {
+      "kind": "log"
+    },
+    "http_fetch": {
+      "kind": "network",
+      "host_arg": "url",
+      "host_arg_is_url": true
+    },
+    "run_script": {
+      "kind": "exec",
+      "code_arg": "code"
+    },
+    "net.connect": {
+      "kind": "network",
+      "host_arg": "host",
+      "via": "egress-proxy"
+    }
+  },
+  "controls": [
+    {
+      "id": "P1",
+      "title": "Patient PII after hours",
+      "text": "Agents must not read patient fields labeled `PII` outside business hours (Sunday-Thursday 07:00-19:00, Asia/Jerusalem) unless the session has an active `break_glass` flag",
+      "source": {
+        "file": "policies/hospital.md",
+        "line": 15
+      },
+      "effect": "deny",
+      "match": {
+        "tools": [
+          "get_patient_record"
+        ],
+        "agents": [
+          "*"
+        ],
+        "from": "read patient fields labeled `PII`"
+      },
+      "when": [
+        {
+          "type": "outside_hours",
+          "days": [
+            "sun",
+            "mon",
+            "tue",
+            "wed",
+            "thu"
+          ],
+          "start": "07:00",
+          "end": "19:00",
+          "tz": "Asia/Jerusalem",
+          "from": "outside business hours (Sunday-Thursday 07:00-19:00, Asia/Jerusalem)"
+        },
+        {
+          "type": "reads_any_field",
+          "label": "PII",
+          "fields": [
+            "address",
+            "date_of_birth",
+            "name",
+            "national_id",
+            "phone"
+          ],
+          "from": "patient fields labeled `PII`"
+        }
+      ],
+      "unless": [
+        {
+          "type": "session_flag",
+          "flag": "break_glass",
+          "from": "the session has an active `break_glass` flag"
+        }
+      ],
+      "assumptions": []
+    },
+    {
+      "id": "P2",
+      "title": "Prescribing needs a physician step-up",
+      "text": "No agent may call `prescribe_medication` unless a `physician` completed step-up authentication within the last 5 minutes",
+      "source": {
+        "file": "policies/hospital.md",
+        "line": 19
+      },
+      "effect": "deny",
+      "match": {
+        "tools": [
+          "prescribe_medication"
+        ],
+        "agents": [
+          "*"
+        ],
+        "from": "call `prescribe_medication`"
+      },
+      "when": [],
+      "unless": [
+        {
+          "type": "step_up",
+          "role": "physician",
+          "max_age_s": 300,
+          "from": "a `physician` completed step-up authentication within the last 5 minutes"
+        }
+      ],
+      "assumptions": []
+    },
+    {
+      "id": "P3",
+      "title": "National ID numbers stay inside the care team",
+      "text": "Patient national ID numbers must never appear in messages to the `research` agent or in logs",
+      "source": {
+        "file": "policies/hospital.md",
+        "line": 23
+      },
+      "effect": "deny",
+      "match": {
+        "tools": [
+          "send_message",
+          "write_log"
+        ],
+        "agents": [
+          "*"
+        ],
+        "from": "appear in messages to the `research` agent or in logs"
+      },
+      "when": [
+        {
+          "type": "sink_in",
+          "sinks": [
+            "agent:research",
+            "log"
+          ],
+          "from": "in messages to the `research` agent or in logs"
+        },
+        {
+          "type": "content_matches",
+          "detector": "il_national_id",
+          "from": "Patient national ID numbers"
+        }
+      ],
+      "unless": [],
+      "assumptions": [
+        "the gateway's own audit log is always redacted with the same detector"
+      ]
+    },
+    {
+      "id": "P4",
+      "title": "Script and agent egress allowlist",
+      "text": "Agents, and any scripts they run, may only connect to `fhir.shfela.internal` and `labs.shfela.internal`; all other network egress is denied",
+      "source": {
+        "file": "policies/hospital.md",
+        "line": 27
+      },
+      "effect": "deny",
+      "match": {
+        "tools": [
+          "http_fetch",
+          "net.connect"
+        ],
+        "agents": [
+          "*"
+        ],
+        "from": "Agents, and any scripts they run, may only connect"
+      },
+      "when": [
+        {
+          "type": "host_not_in",
+          "hosts": [
+            "fhir.shfela.internal",
+            "labs.shfela.internal"
+          ],
+          "from": "may only connect to `fhir.shfela.internal` and `labs.shfela.internal`"
+        }
+      ],
+      "unless": [],
+      "assumptions": [
+        "any port on an allowlisted host is allowed (the policy names hosts, not ports)"
+      ]
+    }
+  ]
+}

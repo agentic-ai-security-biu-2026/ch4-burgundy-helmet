@@ -1,0 +1,390 @@
+"""Deterministic English -> IR compiler. Offline: no LLM, no network.
+
+The compiler accepts a small controlled-English grammar (see docs/DESIGN.md):
+
+    <subject> must not | may not | must never | never <predicate> [unless|without <exception>]
+    No agent may <predicate> [unless|without <exception>]
+    <subject> may only connect to <hosts>; all other network egress is denied
+    <tools> require <approval> before execution
+
+Predicates are resolved against a catalog (tools, data labels, agents, roles),
+so a policy that names a tool or label the system does not have is a compile
+error instead of a control that silently never matches. Every phrase that
+could change the meaning of a clause must be understood; if it is not, the
+whole document fails to compile (fail closed).
+"""
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from . import ir
+from .detectors import detector_for_phrase
+
+COMPILER = "policyc/1"
+
+
+class CompileError(Exception):
+    def __init__(self, policy_id: str, message: str):
+        super().__init__(f"{policy_id}: {message}")
+        self.policy_id = policy_id
+
+
+class CompileFailed(Exception):
+    def __init__(self, errors: list[CompileError]):
+        super().__init__("\n".join(str(e) for e in errors))
+        self.errors = errors
+
+
+# --- document structure -------------------------------------------------------
+
+_HEADING = re.compile(r"^##\s+(?:Policy\s+)?(?P<id>[A-Za-z]+\d*|\d+)\s*[—–:-]\s*(?P<title>.+?)\s*$")
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+(?=[A-Z`])")
+
+
+def parse_document(md: str) -> list[dict]:
+    """Split a policy document into clauses: one per sentence under each `## <id> — <title>`."""
+    policies: list[dict] = []
+    current: dict | None = None
+    fenced = False
+    for lineno, line in enumerate(md.splitlines(), 1):
+        if line.lstrip().startswith("```"):
+            fenced = not fenced
+            continue
+        if fenced:
+            continue
+        m = _HEADING.match(line)
+        if m:
+            current = {"id": m["id"], "title": m["title"], "line": lineno, "parts": []}
+            policies.append(current)
+        elif line.startswith("#"):
+            current = None
+        elif current is not None and line.strip():
+            current.setdefault("text_line", lineno)
+            current["parts"].append(line.strip())
+    clauses = []
+    for p in policies:
+        sentences = [s for s in _SENTENCE_END.split(" ".join(p["parts"])) if s.strip()]
+        for i, sentence in enumerate(sentences, 1):
+            cid = p["id"] if len(sentences) == 1 else f"{p['id']}.{i}"
+            clauses.append({"id": cid, "title": p["title"], "text": sentence,
+                            "line": p.get("text_line", p["line"])})
+    return clauses
+
+
+def normalize(text: str) -> str:
+    text = text.replace("’", "'").replace("“", '"').replace("”", '"')
+    text = re.sub(r"[–—]", "-", text)
+    text = re.sub(r"\*\*|__", "", text)
+    return re.sub(r"\s+", " ", text).strip().rstrip(".")
+
+
+# --- grammar ------------------------------------------------------------------
+
+_TICK = re.compile(r"`([^`]+)`")
+_ALLOWLIST = re.compile(
+    r"(?P<subj>.+?) may only connect to (?P<hosts>.+?)\s*[;,]\s*"
+    r"all other (?:network )?(?:egress|connections?) (?:is|are) denied", re.I)
+_REQUIRE = re.compile(r"(?P<subj>.+?) requires? (?P<req>.+?) before (?:execution|running)", re.I)
+_NO_AGENT = re.compile(r"(?P<subj>no agents?) (?:may|shall|can) (?P<pred>.+)", re.I)
+_PROHIBIT = re.compile(
+    r"(?P<subj>.+?) (?:must not|may not|shall not|must never|may never|can never|cannot|never) (?P<pred>.+)",
+    re.I)
+_EXCEPTION = re.compile(r"\s+(?:unless|without|except (?:when|if))\s+", re.I)
+_HOURS = re.compile(r"\s+outside (?:of )?business hours(?:\s*\((?P<win>[^)]*)\))?", re.I)
+_WINDOW = re.compile(
+    r"(?P<d1>[a-z]+)\s*-\s*(?P<d2>[a-z]+)\s+(?P<t1>\d{1,2}:\d{2})\s*-\s*(?P<t2>\d{1,2}:\d{2})"
+    r"\s*,\s*(?P<tz>[A-Za-z_]+(?:/[A-Za-z_+-]+)+)", re.I)
+_CALL = re.compile(r"(?:call|invoke|use) (?:the )?(?P<obj>.+)", re.I)
+_READ = re.compile(r"(?:read|access|view) (?P<obj>.+)", re.I)
+_APPEAR = re.compile(r"appear in (?P<sinks>.+)", re.I)
+_TOOL_LIST = re.compile(r"(?:`[\w.-]+`(?:\s*,\s*(?:and |or )?|\s+(?:and|or)\s+)?)+(?:\s+tools?)?", re.I)
+_EXTERNAL = re.compile(r"external (?:\(non-allowlisted\) )?(?:apis|services|hosts|endpoints)", re.I)
+_LABELED = re.compile(r"(?:(?:patient|customer|any|all) )?fields labeled `(?P<label>[\w-]+)`", re.I)
+_MUTATES = re.compile(r"any tool that (?:mutates|modifies|changes|writes) (?P<res>\w+) records", re.I)
+_STEP_UP = re.compile(
+    r"(?:the session|(?:a|an) `(?P<role>[\w-]+)`) (?:has )?completed (?:a )?step-up authentication "
+    r"within the last (?P<n>\d+) (?P<unit>second|minute|hour)s?", re.I)
+_FLAG = re.compile(r"the session has an active `(?P<flag>[\w-]+)` flag", re.I)
+_APPROVAL_FLAG = re.compile(r"an? explicit approval flag on the session", re.I)
+_HUMAN_APPROVAL = re.compile(r"an? (?:explicit )?human approval(?: token)?(?: on the session)?", re.I)
+_HOST = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+")
+_UNIT_S = {"second": 1, "minute": 60, "hour": 3600}
+
+
+class _Clause:
+    """Compiles one normalized sentence into one control."""
+
+    def __init__(self, cid: str, title: str, text: str, line: int, source: str, catalog: dict):
+        self.id, self.title, self.text, self.line, self.source = cid, title, text, line, source
+        self.catalog = catalog
+        self.tools: dict = catalog["tools"]
+        self.when: list[dict] = []
+        self.unless: list[dict] = []
+        self.assumptions: list[str] = []
+        self.match_from = ""
+
+    def fail(self, message: str) -> CompileError:
+        return CompileError(self.id, f"{message} -- in: {self.text!r}")
+
+    # ---- entry point
+    def compile(self) -> dict:
+        s = self.text
+        if m := _ALLOWLIST.fullmatch(s):
+            agents = self.subject(m["subj"])
+            tools = self.allowlist(m["hosts"])
+            self.match_from = f"{m['subj'].strip()} may only connect"
+        elif m := _REQUIRE.fullmatch(s):
+            agents = ["*"]
+            tools = self.tool_selection(m["subj"])
+            self.requirement(m["req"])
+        elif m := (_NO_AGENT.fullmatch(s) or _PROHIBIT.fullmatch(s)):
+            agents, tools = self.prohibition(m["subj"], m["pred"])
+        else:
+            raise self.fail("no recognised normative form (expected 'must not', 'may not', 'never', "
+                            "'No agent may', 'may only connect to ...', or 'require ... before execution')")
+        return {
+            "id": self.id,
+            "title": self.title,
+            "text": self.text,
+            "source": {"file": self.source, "line": self.line},
+            "effect": "deny",
+            "match": {"tools": sorted(tools), "agents": agents, "from": self.match_from},
+            "when": self.when,
+            "unless": self.unless,
+            "assumptions": self.assumptions,
+        }
+
+    # ---- subjects
+    def subject(self, subj: str) -> list[str]:
+        s = subj.strip().strip(",")
+        if re.fullmatch(r"(?:all |any )?agents?(?:,? and (?:any )?scripts (?:they|it) runs?,?)?|no agents?", s, re.I):
+            return ["*"]
+        named = [a for a in _TICK.findall(s) if a in self.catalog.get("agents", [])]
+        if named and re.fullmatch(r"(?:the )?(?:`[\w-]+`(?:,? (?:and|or) )?)+ agents?", s, re.I):
+            return sorted(named)
+        self.assumptions.append(f"subject {s!r} names no catalog agent; the deny applies to every agent "
+                                "(fail-safe widening)")
+        return ["*"]
+
+    # ---- clause forms
+    def prohibition(self, subj: str, pred: str) -> tuple[list[str], list[str]]:
+        exc = None
+        if m := _EXCEPTION.search(pred):
+            pred, exc = pred[:m.start()], pred[m.end():]
+        if m := _HOURS.search(pred):
+            self.hours(m["win"], m.group(0).strip())
+            pred = pred[:m.start()] + pred[m.end():]
+        pred = pred.strip()
+        if m := _CALL.fullmatch(pred):
+            tools = self.call_target(m["obj"])
+            agents = self.subject(subj)
+        elif m := _READ.fullmatch(pred):
+            tools = self.read_target(m["obj"])
+            agents = self.subject(subj)
+        elif m := _APPEAR.fullmatch(pred):
+            tools = self.flow_target(subj, m["sinks"])
+            agents = ["*"]
+        else:
+            raise self.fail(f"cannot interpret action {pred!r} (expected call/read/appear in)")
+        self.match_from = self.match_from or pred
+        if exc is not None:
+            self.exception(exc)
+        return agents, tools
+
+    def allowlist(self, hosts_text: str) -> list[str]:
+        hosts = _TICK.findall(hosts_text)
+        leftover = re.sub(r"`[^`]+`|,|\band\b|\bor\b|\s", "", hosts_text)
+        if not hosts or leftover:
+            raise self.fail(f"cannot read host list {hosts_text!r} (use `host` names)")
+        for h in hosts:
+            if not _HOST.fullmatch(h.lower()):
+                raise self.fail(f"{h!r} is not a host name")
+        self.when.append({"type": "host_not_in", "hosts": sorted({h.lower() for h in hosts}),
+                          "from": f"may only connect to {hosts_text}"})
+        self.assumptions.append("any port on an allowlisted host is allowed (the policy names hosts, not ports)")
+        return self.kind("network")
+
+    def requirement(self, req: str) -> None:
+        if _HUMAN_APPROVAL.fullmatch(req):
+            self.unless.append({"type": "human_approval", "from": req})
+        elif m := _STEP_UP.fullmatch(req):
+            self.unless.append(self.step_up(m))
+        else:
+            raise self.fail(f"cannot interpret requirement {req!r}")
+
+    # ---- targets
+    def kind(self, kind: str) -> list[str]:
+        tools = [t for t, spec in self.tools.items() if spec.get("kind") == kind]
+        if not tools:
+            raise self.fail(f"catalog has no tool of kind {kind!r}")
+        return tools
+
+    def known_tools(self, names: list[str]) -> list[str]:
+        unknown = [t for t in names if t not in self.tools]
+        if unknown:
+            raise self.fail(f"unknown tool(s) {unknown}; the catalog defines {sorted(self.tools)}")
+        return names
+
+    def tool_selection(self, text: str) -> list[str]:
+        tools = self.known_tools(_TICK.findall(text))
+        rest = text
+        if m := _MUTATES.search(text):
+            res = m["res"].lower()
+            writers = [t for t, spec in self.tools.items()
+                       if spec.get("kind") == "write" and spec.get("resource") == res]
+            if not writers:
+                raise self.fail(f"catalog has no write tool for resource {res!r}")
+            tools += writers
+            rest = text[:m.start()] + text[m.end():]
+        leftover = re.sub(r"`[^`]+`|,|\band\b|\bor\b|\s", "", rest)
+        if not tools or leftover:
+            raise self.fail(f"cannot read tool selection {text!r}")
+        self.match_from = text
+        return sorted(set(tools))
+
+    def call_target(self, obj: str) -> list[str]:
+        if _TOOL_LIST.fullmatch(obj):
+            return self.known_tools(_TICK.findall(obj))
+        if _EXTERNAL.fullmatch(obj):
+            allow = self.catalog.get("egress_allowlist")
+            if not allow:
+                raise self.fail("'external' needs an egress_allowlist in the catalog")
+            self.when.append({"type": "host_not_in", "hosts": sorted(allow), "from": obj})
+            return self.kind("network")
+        raise self.fail(f"cannot interpret call target {obj!r}")
+
+    def read_target(self, obj: str) -> list[str]:
+        m = _LABELED.fullmatch(obj)
+        if not m:
+            raise self.fail(f"cannot interpret read target {obj!r} (expected 'fields labeled `LABEL`')")
+        label = m["label"]
+        tools, fields = [], set()
+        for name, spec in self.tools.items():
+            hits = {f for f, labels in spec.get("fields", {}).items() if label in labels}
+            if spec.get("kind") == "read" and hits:
+                tools.append(name)
+                fields |= hits
+        if not tools:
+            raise self.fail(f"no catalog field is labeled {label!r}")
+        self.when.append({"type": "reads_any_field", "label": label, "fields": sorted(fields), "from": obj})
+        return tools
+
+    def flow_target(self, subj: str, sinks_text: str) -> list[str]:
+        detector = detector_for_phrase(subj)
+        if not detector:
+            raise self.fail(f"no detector understands the data {subj!r}")
+        sinks, tools = [], set()
+        for item in re.split(r"\s*,\s*(?:or |and )?|\s+or\s+|\s+and\s+", sinks_text.strip()):
+            if m := re.fullmatch(r"(?:in )?(?:messages?|chats?) (?:sent )?to the `(?P<agent>[\w-]+)` agent", item, re.I):
+                if m["agent"] not in self.catalog.get("agents", []):
+                    raise self.fail(f"unknown agent {m['agent']!r}")
+                sinks.append(f"agent:{m['agent']}")
+                tools |= set(self.kind("message"))
+            elif re.fullmatch(r"(?:in )?(?:the |any )?logs?", item, re.I):
+                sinks.append("log")
+                tools |= set(self.kind("log"))
+            else:
+                raise self.fail(f"cannot interpret destination {item!r}")
+        self.when.append({"type": "sink_in", "sinks": sorted(sinks), "from": f"in {sinks_text}"})
+        self.when.append({"type": "content_matches", "detector": detector, "from": subj})
+        self.match_from = f"appear in {sinks_text}"
+        self.assumptions.append("the gateway's own audit log is always redacted with the same detector")
+        return sorted(tools)
+
+    # ---- conditions
+    def hours(self, window: str | None, span: str) -> None:
+        if window and re.search(r"\d", window):
+            m = _WINDOW.fullmatch(window.strip())
+            if not m:
+                raise self.fail(f"cannot read business-hours window {window!r} "
+                                "(expected e.g. 'Sunday-Thursday 07:00-19:00, Asia/Jerusalem')")
+            try:
+                ZoneInfo(m["tz"])
+            except (ZoneInfoNotFoundError, ValueError):
+                raise self.fail(f"unknown time zone {m['tz']!r}") from None
+            d1, d2 = m["d1"][:3].lower(), m["d2"][:3].lower()
+            if d1 not in ir.DAYS or d2 not in ir.DAYS:
+                raise self.fail(f"unknown day in {window!r}")
+            i, days = ir.DAYS.index(d1), []
+            while True:
+                days.append(ir.DAYS[i])
+                if ir.DAYS[i] == d2:
+                    break
+                i = (i + 1) % 7
+            start, end = (f"{int(t.split(':')[0]):02d}:{t.split(':')[1]}" for t in (m["t1"], m["t2"]))
+            if not start < end:
+                raise self.fail("overnight business-hours windows are not supported")
+            spec = {"days": days, "start": start, "end": end, "tz": m["tz"]}
+        else:
+            spec = self.catalog.get("business_hours")
+            if not spec:
+                raise self.fail("policy says 'business hours' but neither it nor the catalog defines them")
+            self.assumptions.append("business hours not stated in the clause; using catalog default "
+                                    f"{','.join(spec['days'])} {spec['start']}-{spec['end']} {spec['tz']}")
+        self.when.append({"type": "outside_hours", **spec, "from": span})
+
+    def step_up(self, m: re.Match) -> dict:
+        role = m["role"]
+        if role and role not in self.catalog.get("roles", []):
+            raise self.fail(f"unknown role {role!r}")
+        return {"type": "step_up", "role": role, "max_age_s": int(m["n"]) * _UNIT_S[m["unit"].lower()],
+                "from": m.group(0)}
+
+    def exception(self, exc: str) -> None:
+        exc = exc.strip()
+        if m := _STEP_UP.fullmatch(exc):
+            self.unless.append(self.step_up(m))
+        elif m := _FLAG.fullmatch(exc):
+            self.unless.append({"type": "session_flag", "flag": m["flag"], "from": exc})
+        elif _APPROVAL_FLAG.fullmatch(exc):
+            self.unless.append({"type": "session_flag", "flag": "approval", "from": exc})
+        elif _HUMAN_APPROVAL.fullmatch(exc):
+            self.unless.append({"type": "human_approval", "from": exc})
+        else:
+            raise self.fail(f"cannot interpret exception {exc!r}; refusing to guess what it permits")
+
+
+# --- public API ---------------------------------------------------------------
+
+def compile_clauses(md: str, catalog: dict, source: str = "policy.md") -> tuple[list[dict], list[CompileError]]:
+    """Compile every clause; return (controls, errors) so callers can report all problems at once."""
+    controls, errors = [], []
+    for c in parse_document(md):
+        try:
+            controls.append(_Clause(c["id"], c["title"], normalize(c["text"]), c["line"], source, catalog).compile())
+        except CompileError as e:
+            errors.append(e)
+    if not controls and not errors:
+        errors.append(CompileError("document", "no '## <id> - <title>' policy sections found"))
+    return controls, errors
+
+
+def _display(path: str) -> str:
+    """Repo-relative path when possible, so artifacts are identical wherever they are built."""
+    try:
+        return Path(path).resolve().relative_to(Path.cwd().resolve()).as_posix()
+    except ValueError:
+        return Path(path).as_posix()
+
+
+def compile_files(policy_path: str, catalog_path: str) -> dict:
+    """Compile a policy document into a validated artifact; raise CompileFailed on any error."""
+    md_bytes = Path(policy_path).read_bytes()
+    cat_bytes = Path(catalog_path).read_bytes()
+    catalog = json.loads(cat_bytes)
+    controls, errors = compile_clauses(md_bytes.decode("utf-8"), catalog, _display(policy_path))
+    if errors:
+        raise CompileFailed(errors)
+    artifact = {
+        "ir_version": ir.IR_VERSION,
+        "compiler": COMPILER,
+        "source": {"file": _display(policy_path), "sha256": ir.sha256(md_bytes)},
+        "catalog": {"file": _display(catalog_path), "sha256": ir.sha256(cat_bytes),
+                    "name": catalog.get("name", "")},
+        "tools": catalog["tools"],
+        "controls": controls,
+    }
+    return ir.validate(artifact)
