@@ -56,7 +56,8 @@ pip install pytest && python3 -m pytest      # 65 passed, 4 xfailed (the xfails 
 **3. Run the harness and the attack demo:**
 
 ```bash
-make demo        # docker compose up (compiler, pep, egress, sandbox, lab stub, fhir) + scripted attack
+make baseline    # the attack straight at the lab tool gateway, no policyc: everything dangerous executes
+make demo        # docker compose up (compiler, pep, egress, sandbox, lab stub, fhir) + the same attack, enforced
 make audit       # every decision, each denial traced to its English clause
 make down
 ```

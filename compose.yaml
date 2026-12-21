@@ -107,6 +107,18 @@ services:
       ADMIN_TOKEN: ${ADMIN_TOKEN:-demo-admin-token}
     networks: [agent-net]
 
+  # The same attack with no policyc in front, for the before/after in the demo.
+  baseline:
+    <<: *policyc
+    profiles: ["demo"]
+    entrypoint: ["python", "demo/run_demo.py", "--baseline"]
+    depends_on:
+      mcp-gateway: {condition: service_started}
+    environment:
+      GATEWAY_URL: http://mcp-gateway:8090
+      GATEWAY_TOKEN: ${GATEWAY_TOKEN:-lab-gateway-token}
+    networks: [backend-net]
+
   # Optional: the lab's OpenShell sandbox control plane (not used by the policy path).
   openshell-init:
     profiles: ["openshell"]
