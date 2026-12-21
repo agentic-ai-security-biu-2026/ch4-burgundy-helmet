@@ -11,7 +11,7 @@ Full process: [hub submission guide](https://github.com/agentic-ai-security-biu-
 
 ## README
 
-- [ ] Team name + member names (and GitHub usernames)  _(team name done; full roster TODO)_
+- [x] Team name + member names (and GitHub usernames)
 - [x] Challenge#4 — Policy Compiler
 - [x] **Demo link** (slides **or** ≤5–7 min recording) — reachable without asking you  _(slides: [`docs/demo-slides.pdf`](docs/demo-slides.pdf), in the repo itself)_
 - [x] How to run / pointer to `GUIDE.md`

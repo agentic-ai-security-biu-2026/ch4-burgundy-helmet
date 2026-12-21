@@ -1,9 +1,16 @@
 # ch4-burgundy-helmet — Policy Compiler
 
 **Team:** burgundy helmet
+
 **Challenge:** Challenge#4 — Policy Compiler (NL policy → enforceable controls)
-**Members:** _TODO: Full name (@github-username) for each of the 3–6 members_
-- Tohar Cohen (@toharcohen7)
+
+**Members:**
+
+- Tohar Cohen ([@toharcohen7](https://github.com/toharcohen7))
+- Daniel Jenudi ([@danieljenudi](https://github.com/danieljenudi))
+- Harel Mizrahi ([@HarelMiz](https://github.com/HarelMiz))
+- Meital Basael ([@Meital1234](https://github.com/Meital1234))
+- Dvir Hadad ([@dvirha9](https://github.com/dvirha9))
 
 **Demo:** [slides (PDF)](docs/demo-slides.pdf)
 
