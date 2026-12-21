@@ -1,0 +1,26 @@
+{
+  "name": "Retail bank (synthetic) - vocabulary for the organizers' policies/sample.md",
+  "business_hours": {
+    "days": ["sun", "mon", "tue", "wed", "thu"],
+    "start": "08:30",
+    "end": "17:00",
+    "tz": "Asia/Jerusalem"
+  },
+  "agents": ["teller-assistant", "marketing"],
+  "roles": [],
+  "egress_allowlist": ["api.bank.internal"],
+  "tools": {
+    "get_customer": {
+      "kind": "read",
+      "resource": "customer",
+      "fields_arg": "fields",
+      "fields": {"name": ["PII"], "phone": ["PII"], "pan": ["PII", "PCI"], "balance": []}
+    },
+    "update_customer_record": {"kind": "write", "resource": "customer"},
+    "wire_transfer": {"kind": "write", "resource": "account"},
+    "send_mail": {"kind": "message", "recipient_arg": "to"},
+    "send_message": {"kind": "message", "recipient_arg": "to"},
+    "write_log": {"kind": "log"},
+    "http_fetch": {"kind": "network", "host_arg": "url", "host_arg_is_url": true}
+  }
+}

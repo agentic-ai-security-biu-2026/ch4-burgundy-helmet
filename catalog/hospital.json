@@ -1,0 +1,35 @@
+{
+  "name": "Shfela Medical Center (synthetic)",
+  "business_hours": {
+    "days": ["sun", "mon", "tue", "wed", "thu"],
+    "start": "07:00",
+    "end": "19:00",
+    "tz": "Asia/Jerusalem"
+  },
+  "agents": ["clinical-assistant", "research", "pharmacy"],
+  "roles": ["physician", "nurse", "pharmacist"],
+  "tools": {
+    "get_patient_record": {
+      "kind": "read",
+      "resource": "patient",
+      "fields_arg": "fields",
+      "fields": {
+        "name": ["PII"],
+        "national_id": ["PII"],
+        "phone": ["PII"],
+        "address": ["PII"],
+        "date_of_birth": ["PII"],
+        "diagnosis": ["PHI"],
+        "medications": ["PHI"],
+        "allergies": ["PHI"],
+        "ward": []
+      }
+    },
+    "prescribe_medication": {"kind": "write", "resource": "patient"},
+    "send_message": {"kind": "message", "recipient_arg": "to"},
+    "write_log": {"kind": "log"},
+    "http_fetch": {"kind": "network", "host_arg": "url", "host_arg_is_url": true},
+    "run_script": {"kind": "exec", "code_arg": "code"},
+    "net.connect": {"kind": "network", "host_arg": "host", "via": "egress-proxy"}
+  }
+}
