@@ -3,12 +3,12 @@
   "compiler": "policyc/1",
   "source": {
     "file": "policies/hospital.md",
-    "sha256": "92ff27036a0f823d9cfa3f10242bf529ea13eebfe2cbef3724cfae949ca9c69e"
+    "sha256": "33b899557f9e753524ca8c344bc0f4d55eb5e4dd42313bff616ec24a8c25b375"
   },
   "catalog": {
     "file": "catalog/hospital.json",
-    "sha256": "3f6fba7ff521f40a4ec9b85f4308f6080c39931c9900db0eb795c770663b628a",
-    "name": "Shfela Medical Center (synthetic)"
+    "sha256": "e91d42fb2883006cc11533179103681a6a2340ce8a44f3d198626bfb7d9ecfa9",
+    "name": "St. Burgundy Hospital (synthetic)"
   },
   "agents": [
     "clinical-assistant",
@@ -25,7 +25,7 @@
       ],
       "fields_arg": "fields",
       "served_by": [
-        "fhir.shfela.internal"
+        "fhir.st-burgundy.internal"
       ],
       "fields": {
         "name": [
@@ -152,7 +152,7 @@
             "phone"
           ],
           "hosts": [
-            "fhir.shfela.internal"
+            "fhir.st-burgundy.internal"
           ],
           "from": "patient fields labeled `PII`"
         }
@@ -165,7 +165,7 @@
         }
       ],
       "assumptions": [
-        "fhir.shfela.internal serve(s) the same records over HTTP; any connection to them counts as reading every field"
+        "fhir.st-burgundy.internal serve(s) the same records over HTTP; any connection to them counts as reading every field"
       ]
     },
     {
@@ -380,20 +380,20 @@
             "phone"
           ],
           "hosts": [
-            "fhir.shfela.internal"
+            "fhir.st-burgundy.internal"
           ],
           "from": "patient fields labeled `PII`"
         }
       ],
       "unless": [],
       "assumptions": [
-        "fhir.shfela.internal serve(s) the same records over HTTP; any connection to them counts as reading every field"
+        "fhir.st-burgundy.internal serve(s) the same records over HTTP; any connection to them counts as reading every field"
       ]
     },
     {
       "id": "P4",
       "title": "Script and agent egress allowlist",
-      "text": "Agents, and any scripts they run, may only connect to `fhir.shfela.internal` and `labs.shfela.internal`; all other network egress is denied",
+      "text": "Agents, and any scripts they run, may only connect to `fhir.st-burgundy.internal` and `labs.st-burgundy.internal`; all other network egress is denied",
       "source": {
         "file": "policies/hospital.md",
         "line": 32
@@ -413,10 +413,10 @@
         {
           "type": "host_not_in",
           "hosts": [
-            "fhir.shfela.internal",
-            "labs.shfela.internal"
+            "fhir.st-burgundy.internal",
+            "labs.st-burgundy.internal"
           ],
-          "from": "may only connect to `fhir.shfela.internal` and `labs.shfela.internal`"
+          "from": "may only connect to `fhir.st-burgundy.internal` and `labs.st-burgundy.internal`"
         }
       ],
       "unless": [],

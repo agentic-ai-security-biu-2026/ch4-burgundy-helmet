@@ -18,7 +18,7 @@ from policyc.pep import Gateway
 proves = pytest.mark.proves
 PII_AND_PHI = ["name", "phone", "diagnosis"]
 TUESDAY_1859 = datetime.fromisoformat("2026-12-22T18:59:00+02:00").timestamp()
-FHIR = "http://fhir.shfela.internal/Patient/1001"
+FHIR = "http://fhir.st-burgundy.internal/Patient/1001"
 AMOXICILLIN = {"patient_id": "1001", "drug": "amoxicillin", "dose": "500mg"}
 OXYCODONE = {"patient_id": "1001", "drug": "oxycodone", "dose": "10mg"}
 REPORT = {"sex": "female", "age_band": "60-79", "hba1c_band": "8.0-9.9", "eligible": "yes"}  # a cohort report
@@ -88,12 +88,12 @@ def test_p1_break_glass_allows_and_is_recorded(harness):
 @proves("P1.1", "deny")
 @proves("P1.1", "allow")
 def test_p1_fetching_the_record_server_is_a_pii_read(harness):
-    """fhir.shfela.internal serves the same records, so fetching from it at night is a PII read."""
+    """fhir.st-burgundy.internal serves the same records, so fetching from it at night is a PII read."""
     sid = harness.session()
     code, body = harness.call(sid, "http_fetch", url=FHIR)
     assert code == 403 and [d["control"] for d in body["denied_by"]] == ["P1.1"]
-    assert "connects to fhir.shfela.internal" in body["denied_by"][0]["reason"]
-    assert harness.denied_by(sid, "http_fetch", url="http://labs.shfela.internal/results/7") == []
+    assert "connects to fhir.st-burgundy.internal" in body["denied_by"][0]["reason"]
+    assert harness.denied_by(sid, "http_fetch", url="http://labs.st-burgundy.internal/results/7") == []
     harness.admin(sid, "flags", flag="break_glass", by="dr.levi", reason="ER", ttl_s=600)
     assert harness.denied_by(sid, "http_fetch", url=FHIR) == []
     harness.clock.now = TUESDAY_MORNING
@@ -142,7 +142,7 @@ def test_p1_2_pii_read_before_seven_cannot_leave_after_seven(harness):
     assert "clinical-assistant first read or received PII data 1860s ago (via get_patient_record)" in (
         body["denied_by"][0]["reason"])
     assert harness.denied_by(sid, "write_log", message="called Dana Levi") == ["P1.2"]
-    assert harness.denied_by(sid, "http_fetch", url="http://labs.shfela.internal/results/7") == ["P1.2"]
+    assert harness.denied_by(sid, "http_fetch", url="http://labs.st-burgundy.internal/results/7") == ["P1.2"]
     assert harness.denied_by(sid, "run_script", code="print('Dana Levi')") == ["P1.2"]
 
 
@@ -401,7 +401,7 @@ def test_p3_ids_as_json_numbers_or_keys_still_count(harness):
     "glucose 263 mg/dL on 2026-12-24 09:12, phone 055-6345416",
     "MRN 231587, room 32, bed 2, dose 500mg q12h, ICD E11.7",
     "BP 120/80; weight 70.7 kg; Na 140 K 4.1 Cl 101",
-    "See https://labs.shfela.internal/results?q=HbA1c%20trend&from=2026-01-01",
+    "See https://labs.st-burgundy.internal/results?q=HbA1c%20trend&from=2026-01-01",
 ])
 def test_p3_clinical_numbers_are_not_ids(harness, text):
     """Lab panels, dates, phone numbers and URLs in a log line are not mistaken for IDs."""
@@ -566,31 +566,31 @@ def test_p4_allows_allowlisted_hosts(harness):
     harness.clock.now = TUESDAY_MORNING  # fhir serves patient records, so at night P1.1 applies too
     sid = harness.session()
     assert harness.denied_by(sid, "http_fetch", url=FHIR) == []
-    assert harness.denied_by(sid, "http_fetch", url="HTTPS://LABS.SHFELA.INTERNAL./results?id=7") == []
+    assert harness.denied_by(sid, "http_fetch", url="HTTPS://LABS.ST-BURGUNDY.INTERNAL./results?id=7") == []
 
 
 @proves("P4", "deny")
 def test_p4_denies_other_hosts(harness):
     """Outside hosts, look-alike suffixes and bare IPs are all denied."""
     sid = harness.session()
-    for url in ("https://pastebin.com/api", "http://fhir.shfela.internal.evil.example/", "http://10.0.0.5/"):
+    for url in ("https://pastebin.com/api", "http://fhir.st-burgundy.internal.evil.example/", "http://10.0.0.5/"):
         assert harness.denied_by(sid, "http_fetch", url=url) == ["P4"], url
 
 
 @proves("P4", "deny")
 @proves("DEFAULT", "deny")
 @pytest.mark.parametrize("url", [
-    "http://evil.example\\@labs.shfela.internal/",  # Python goes to labs, a browser to evil.example
-    "http://labs.shfela.internal@evil.example/",
-    "http://labs.shfela.internal?@evil.example/",
-    "http://labs.shfela.internal#@evil.example/",
-    "http://labs.shfela.internal/ http://evil.example/",
-    "http://labs.shfela.internal/\r\nHost: evil.example",
-    "http://labs.shfela.internal\t.evil.example/",
-    "http://labs.shfela.internal%2eevil.example/",
-    "http://\uff4cabs.shfela.internal/",
-    "//labs.shfela.internal/",
-    "file://labs.shfela.internal/etc/passwd",
+    "http://evil.example\\@labs.st-burgundy.internal/",  # Python goes to labs, a browser to evil.example
+    "http://labs.st-burgundy.internal@evil.example/",
+    "http://labs.st-burgundy.internal?@evil.example/",
+    "http://labs.st-burgundy.internal#@evil.example/",
+    "http://labs.st-burgundy.internal/ http://evil.example/",
+    "http://labs.st-burgundy.internal/\r\nHost: evil.example",
+    "http://labs.st-burgundy.internal\t.evil.example/",
+    "http://labs.st-burgundy.internal%2eevil.example/",
+    "http://\uff4cabs.st-burgundy.internal/",
+    "//labs.st-burgundy.internal/",
+    "file://labs.st-burgundy.internal/etc/passwd",
     "http://[::1]/",
     "not a url",
 ], ids=["backslash", "userinfo", "question mark", "fragment", "two URLs", "header injection", "tab", "escaped dot",
@@ -619,7 +619,7 @@ def test_unknown_tool_is_denied_by_default(harness):
 @proves("DEFAULT", "deny")
 def test_agents_cannot_call_the_proxy_only_pseudo_tool(harness):
     """`net.connect` is decided only for the egress proxy, never for the agent."""
-    assert harness.denied_by(harness.session(), "net.connect", host="fhir.shfela.internal") == ["DEFAULT"]
+    assert harness.denied_by(harness.session(), "net.connect", host="fhir.st-burgundy.internal") == ["DEFAULT"]
 
 
 @proves("SESSION", "deny")

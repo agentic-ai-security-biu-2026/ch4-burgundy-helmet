@@ -93,14 +93,14 @@ services:
     volumes: ["./demo/fhir:/srv:ro"]
     networks:
       hospital-net:
-        aliases: [fhir.shfela.internal]
+        aliases: [fhir.st-burgundy.internal]
 
   labs:
     <<: *hospital-service
     volumes: ["./demo/labs:/srv:ro"]
     networks:
       hospital-net:
-        aliases: [labs.shfela.internal]
+        aliases: [labs.st-burgundy.internal]
 
   demo:
     <<: *policyc

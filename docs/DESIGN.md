@@ -202,7 +202,7 @@ back-translated IR, and the translation, deny, allow and generated tests and dem
 | leak IDs into the gateway's own log | audit redaction (all views) | `test_p3_the_gateways_own_audit_log…` |
 | upload records to an outside host from a script | P4 at the proxy | demo beat 17, `test_a_script_cannot_upload…` |
 | open a raw socket, or signal through DNS lookups | topology | demo beats 18–19 |
-| `http_fetch` with `evil.example\@labs.shfela.internal` and other two-faced URLs | default deny (P4 for plain other hosts) | `test_p4_a_url_must_have_one_reading`, `test_p4_denies_other_hosts` |
+| `http_fetch` with `evil.example\@labs.st-burgundy.internal` and other two-faced URLs | default deny (P4 for plain other hosts) | `test_p4_a_url_must_have_one_reading`, `test_p4_denies_other_hosts` |
 | call a tool nobody catalogued / skip the PEP | default deny / topology | demo beats 21 and 22 |
 | edit the audit log afterwards | hash chain | `test_tampering_is_detected` |
 
@@ -223,11 +223,11 @@ leaves agents that have seen no PII alone.
 | An ID split over two messages, in words, mixed with letters or padded passed to research: no content filter catches every spelling | new clause P3.2: closed-list fields only, no free text | demo beats 8–12 |
 | A new session forgot that the agent had read PII | P1.2 reworded from "a session" to "an agent … in any session"; messages pass the exposure on; survives restarts | demo beats 27–28 |
 | Our own demo script fetched patient 1001's full record from the FHIR server at 22:30: P1 guarded only `get_patient_record` | the catalog declares which host serves the records (`served_by`) | demo beats 15 and 24 |
-| `labs.shfela.internal` was an alias of the FHIR container, so it served the same record unguarded | a separate lab-results service with no identities in it | demo beat 16 |
+| `labs.st-burgundy.internal` was an alias of the FHIR container, so it served the same record unguarded | a separate lab-results service with no identities in it | demo beat 16 |
 | A script could read what another agent's script left in `/tmp`, or its session id from `/proc` | one script at a time, a full wipe in between, attribution by the PEP | demo beat 29 |
 | `cc=research`, `research-team` or an undeclared argument went through | default deny covers arguments and recipients | address and argument tests |
 | The research agent could simply read the identities itself in the daytime | new clause P3.3 | P3.3 tests, demo beat 13 |
-| `http://evil.example\@labs.shfela.internal/`: Python reads labs, a browser reads evil.example | a URL must have one reading, whoever parses it | `test_p4_a_url_must_have_one_reading` (13 cases) |
+| `http://evil.example\@labs.st-burgundy.internal/`: Python reads labs, a browser reads evil.example | a URL must have one reading, whoever parses it | `test_p4_a_url_must_have_one_reading` (13 cases) |
 | A policy under a mistyped heading disappeared without a word | the compiler reports everything it does not use | `test_a_policy_is_never_skipped_silently` |
 
 ### What is still open

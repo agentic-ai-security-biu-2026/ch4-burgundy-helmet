@@ -78,7 +78,7 @@ def _altered(artifact: dict):
         ("P3.1", "when", 0, "sinks", ["agent:research"]),
         ("P3.1", "when", 1, "detector", "pan"),
         ("P3.2", "when", 1, "fields", {"sex": ["female", "male", "other"]}),
-        ("P4", "when", 0, "hosts", ["fhir.shfela.internal", "labs.shfela.internal", "other.example"]),
+        ("P4", "when", 0, "hosts", ["fhir.st-burgundy.internal", "labs.st-burgundy.internal", "other.example"]),
     ):
         broken = copy.deepcopy(artifact)
         assert broken["controls"][by_id[cid]][part][j][key] != value

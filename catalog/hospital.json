@@ -1,5 +1,5 @@
 {
-  "name": "Shfela Medical Center (synthetic)",
+  "name": "St. Burgundy Hospital (synthetic)",
   "business_hours": {
     "days": ["sun", "mon", "tue", "wed", "thu"],
     "start": "07:00",
@@ -20,7 +20,7 @@
       "resource": "patient",
       "args": ["patient_id", "fields"],
       "fields_arg": "fields",
-      "served_by": ["fhir.shfela.internal"],
+      "served_by": ["fhir.st-burgundy.internal"],
       "fields": {
         "name": ["PII"],
         "national_id": ["PII"],

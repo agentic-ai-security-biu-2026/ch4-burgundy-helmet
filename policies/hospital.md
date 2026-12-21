@@ -1,4 +1,4 @@
-# Shfela Medical Center — AI agent governance policies
+# St. Burgundy Hospital — AI agent governance policies
 
 Source of truth for team **burgundy helmet**. Each `## P<n>` section is one
 policy, written in plain English by the (synthetic) hospital's privacy office
@@ -29,4 +29,4 @@ The `research` agent must not read patient fields labeled `PII`.
 
 ## P4 — Script and agent egress allowlist
 
-Agents, and any scripts they run, may only connect to `fhir.shfela.internal` and `labs.shfela.internal`; all other network egress is denied.
+Agents, and any scripts they run, may only connect to `fhir.st-burgundy.internal` and `labs.st-burgundy.internal`; all other network egress is denied.

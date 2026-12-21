@@ -49,8 +49,8 @@ def _start(server) -> int:
 class Net:
     def __init__(self, harness, proxy: str, origin_port: int):
         self.harness, self.proxy = harness, proxy
-        self.fhir = f"http://fhir.shfela.internal:{origin_port}"
-        self.labs = f"http://labs.shfela.internal:{origin_port}"
+        self.fhir = f"http://fhir.st-burgundy.internal:{origin_port}"
+        self.labs = f"http://labs.st-burgundy.internal:{origin_port}"
 
     def get(self, url: str, data: bytes | None = None) -> tuple[int, dict]:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": f"http://{self.proxy}"}))
@@ -87,7 +87,7 @@ def net(harness):
     _Origin.hits = []
     origin = ThreadingHTTPServer(("127.0.0.1", 0), _Origin)
     origin_port = _start(origin)
-    hospital = {"fhir.shfela.internal": "127.0.0.1", "labs.shfela.internal": "127.0.0.1"}
+    hospital = {"fhir.st-burgundy.internal": "127.0.0.1", "labs.st-burgundy.internal": "127.0.0.1"}
     proxy = EgressProxy(("127.0.0.1", 0), pdp_client(harness.base, TOKENS["proxy"]),
                         resolve=lambda h: hospital.get(h, "192.0.2.1"))  # TEST-NET: never reached
     address = f"127.0.0.1:{_start(proxy)}"
@@ -159,7 +159,7 @@ def test_a_script_cannot_hide_which_session_it_belongs_to(net, credentials):
     harness = net.harness
     sid = harness.session()
     out = net.script(sid, f"{net.fhir}/Patient/1001", proxy=f"http://{credentials}{net.proxy}")
-    assert "blocked" not in out and net.connections() == [(sid, "fhir.shfela.internal", "allow")]
+    assert "blocked" not in out and net.connections() == [(sid, "fhir.st-burgundy.internal", "allow")]
     harness.clock.now = TUESDAY_NIGHT
     assert harness.denied_by(sid, "send_message", to="pharmacy", body="Dana Levi, 050-0000000") == ["P1.2"]
 
@@ -182,7 +182,7 @@ def test_concurrent_scripts_run_one_at_a_time_and_keep_their_own_session(net):
         t.start()
     for t in threads:
         t.join()
-    assert sorted(net.connections()) == sorted([(a, "labs.shfela.internal", "allow"),
+    assert sorted(net.connections()) == sorted([(a, "labs.st-burgundy.internal", "allow"),
                                                 (b, "b.attacker.example", "deny")])
 
 
@@ -209,7 +209,7 @@ def test_proxy_fails_closed_when_the_pdp_is_unreachable(net):
     proxy = EgressProxy(("127.0.0.1", 0), pdp_client(f"http://127.0.0.1:{port}", "x"))
     net.proxy = f"127.0.0.1:{_start(proxy)}"
     try:
-        code, body = net.get("http://fhir.shfela.internal/")
+        code, body = net.get("http://fhir.st-burgundy.internal/")
         assert code == 403 and "failing closed" in body["error"]
     finally:
         proxy.shutdown()
@@ -219,14 +219,16 @@ def test_proxy_fails_closed_when_the_pdp_is_unreachable(net):
 @proves("EGRESS", "deny")
 def test_the_proxy_reads_requests_strictly():
     """Host is rewritten to the host that was decided on; ambiguous requests are refused, not repaired."""
-    host, port, sent = parse_request(b"GET http://labs.shfela.internal/r?q=1 HTTP/1.1\r\nHost: fhir.shfela.internal\r\n"
+    host, port, sent = parse_request(b"GET http://labs.st-burgundy.internal/r?q=1 HTTP/1.1\r\n"
+                                     b"Host: fhir.st-burgundy.internal\r\n"
                                      b"Proxy-Authorization: Basic eDp4\r\nAccept: */*\r\n\r\n")
-    assert (host, port) == ("labs.shfela.internal", 80)
-    assert sent == b"GET /r?q=1 HTTP/1.1\r\nHost: labs.shfela.internal\r\nAccept: */*\r\nConnection: close\r\n\r\n"
-    for bad in (b"GET /relative HTTP/1.1\r\n\r\n", b"GET ftp://labs.shfela.internal/ HTTP/1.1\r\n\r\n",
-                b"CONNECT labs.shfela.internal HTTP/1.1\r\n\r\n", b"GET http://labs.shfela.internal/ HTTP/9\r\n\r\n",
-                b"GET http://labs.shfela.internal/ HTTP/1.1\r\nX: 1\nHost: fhir.shfela.internal\r\n\r\n",
-                b"GET http://labs.shfela.internal/ HTTP/1.1\r\nHost : fhir.shfela.internal\r\n\r\n"):
+    assert (host, port) == ("labs.st-burgundy.internal", 80)
+    assert sent == b"GET /r?q=1 HTTP/1.1\r\nHost: labs.st-burgundy.internal\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+    for bad in (b"GET /relative HTTP/1.1\r\n\r\n", b"GET ftp://labs.st-burgundy.internal/ HTTP/1.1\r\n\r\n",
+                b"CONNECT labs.st-burgundy.internal HTTP/1.1\r\n\r\n",
+                b"GET http://labs.st-burgundy.internal/ HTTP/9\r\n\r\n",
+                b"GET http://labs.st-burgundy.internal/ HTTP/1.1\r\nX: 1\nHost: fhir.st-burgundy.internal\r\n\r\n",
+                b"GET http://labs.st-burgundy.internal/ HTTP/1.1\r\nHost : fhir.st-burgundy.internal\r\n\r\n"):
         with pytest.raises(ValueError):
             parse_request(bad)
 

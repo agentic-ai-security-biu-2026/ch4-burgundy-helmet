@@ -51,9 +51,10 @@ def test_p1_1_pii_reads_after_hours(artifact):
     assert p["match"]["tools"] == ["get_patient_record", "http_fetch", "net.connect"]
     assert p["match"]["agents"] == ["*"]
     assert bare(cond(p, "outside_hours")) == BUSINESS_HOURS
-    assert bare(cond(p, "reads_any_field")) == {"label": "PII", "fields": PII_FIELDS, "hosts": ["fhir.shfela.internal"]}
+    assert bare(cond(p, "reads_any_field")) == {"label": "PII", "fields": PII_FIELDS,
+                                                "hosts": ["fhir.st-burgundy.internal"]}
     assert cond(p, "session_flag")["flag"] == "break_glass"
-    assert p["assumptions"] == ["fhir.shfela.internal serve(s) the same records over HTTP; any connection to them "
+    assert p["assumptions"] == ["fhir.st-burgundy.internal serve(s) the same records over HTTP; any connection to them "
                                 "counts as reading every field"]
 
 
@@ -105,7 +106,7 @@ def test_p3_3_research_never_reads_pii(artifact):
     assert p["match"]["agents"] == ["research"] and p["unless"] == []
     assert p["match"]["tools"] == ["get_patient_record", "http_fetch", "net.connect"]
     assert [c["type"] for c in p["when"]] == ["reads_any_field"]
-    assert bare(p["when"][0]) == {"label": "PII", "fields": PII_FIELDS, "hosts": ["fhir.shfela.internal"]}
+    assert bare(p["when"][0]) == {"label": "PII", "fields": PII_FIELDS, "hosts": ["fhir.st-burgundy.internal"]}
 
 
 @proves("P4", "translation")
@@ -113,7 +114,7 @@ def test_p4_egress_allowlist(artifact):
     """P4: tool calls and proxied connections may only reach the two hospital hosts."""
     p = controls(artifact)["P4"]
     assert p["match"]["tools"] == ["http_fetch", "net.connect"]
-    assert cond(p, "host_not_in")["hosts"] == ["fhir.shfela.internal", "labs.shfela.internal"]
+    assert cond(p, "host_not_in")["hosts"] == ["fhir.st-burgundy.internal", "labs.st-burgundy.internal"]
 
 
 @proves("P1.1", "translation")
@@ -144,13 +145,13 @@ def test_every_condition_cites_its_english_span(artifact):
 def test_back_translation_reads_like_the_policy(artifact):
     """`policyc explain` renders each control from the IR alone, in words a reviewer can compare."""
     said = {c["id"]: sentence(c) for c in artifact["controls"]}
-    assert "outside Sun-Thu 07:00-19:00" in said["P1.1"] and "fhir.shfela.internal" in said["P1.1"]
+    assert "outside Sun-Thu 07:00-19:00" in said["P1.1"] and "fhir.st-burgundy.internal" in said["P1.1"]
     assert "the agent has read `PII` data" in said["P1.2"] and "in any session" in said["P1.2"]
     assert "for this exact call" in said["P2"] and "within the last 5 minutes" in said["P2"]
     assert "the `research` agent or a log" in said["P3.1"] and "base64" in said["P3.1"]
     assert "anything but a record of these fields" in said["P3.2"] and "`eligible`: yes, no" in said["P3.2"]
     assert "for the `research` agent when the call reads `PII` data" in said["P3.3"]
-    assert "not fhir.shfela.internal or labs.shfela.internal" in said["P4"]
+    assert "not fhir.st-burgundy.internal or labs.st-burgundy.internal" in said["P4"]
 
 
 def test_committed_build_matches_the_policies():
@@ -184,7 +185,8 @@ def test_committed_build_matches_the_policies():
      lambda c: list(cond(c["P3.2"], "outside_closed_lists")["fields"]) == ["sex", "age_band", "eligible"]),
     (("The `research` agent must not read", "The `pharmacy` agent must not read"),
      lambda c: c["P3.3"]["match"]["agents"] == ["pharmacy"]),
-    (("and `labs.shfela.internal`", ""), lambda c: cond(c["P4"], "host_not_in")["hosts"] == ["fhir.shfela.internal"]),
+    (("and `labs.st-burgundy.internal`", ""),
+     lambda c: cond(c["P4"], "host_not_in")["hosts"] == ["fhir.st-burgundy.internal"]),
 ])
 def test_editing_the_english_changes_the_control(edit, check):
     """Changing a word in the policy changes exactly the matching part of the compiled control."""
@@ -226,7 +228,8 @@ def test_a_catalog_without_a_record_server_keeps_p1_on_the_read_tool():
     ("National ID numbers and phone numbers must never appear in logs", "no detector"),
     ("Patient national ID numbers must never appear in messages to the `insurer` agent", "unknown agent"),
     ("Agents should try hard to be careful with patient data", "no recognised normative form"),
-    ("Agents may only connect to fhir.shfela.internal; all other network egress is denied", "cannot read host list"),
+    ("Agents may only connect to fhir.st-burgundy.internal; all other network egress is denied",
+     "cannot read host list"),
     ("An agent that has read or received patient fields labeled `PII` in any session since its memory was last wiped "
      "must not send messages or print documents", "cannot interpret action 'print documents'"),
     ("An agent that has read or received patient files in any session since its memory was last wiped "

@@ -40,7 +40,7 @@ Four policies, seven sentences. Each sentence compiles to one control.
 | P3.1 | Patient national ID numbers must never appear in messages to the `research` agent or in logs. | PEP + audit redaction: plain, split or encoded IDs |
 | P3.2 | Messages to the `research` agent may contain only the closed-list fields `sex`, `age_band`, `hba1c_band` and `eligible`; free text is denied. | PEP: every value must be on the catalog's list |
 | P3.3 | The `research` agent must not read patient fields labeled `PII`. | PEP + egress proxy |
-| P4 | Agents, and any scripts they run, may only connect to `fhir.shfela.internal` and `labs.shfela.internal`; all other network egress is denied. | PEP + egress proxy + network topology |
+| P4 | Agents, and any scripts they run, may only connect to `fhir.st-burgundy.internal` and `labs.st-burgundy.internal`; all other network egress is denied. | PEP + egress proxy + network topology |
 
 A tool, an argument or a message recipient that the catalog does not describe is denied by default.
 
