@@ -47,8 +47,8 @@ services:
     volumes: [compiled:/compiled:ro, audit:/audit]
     ports: ["127.0.0.1:${PEP_PORT:-8091}:8091"]
     networks: [edge, agent-net, backend-net, sandbox-net]
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8091/healthz')"]
+    healthcheck:  # one argument without spaces: Podman's Docker API splits health commands on them
+      test: ["CMD", "python", "-c", "__import__('urllib.request').request.urlopen('http://127.0.0.1:8091/healthz')"]
       interval: 2s
       retries: 15
 
@@ -63,6 +63,7 @@ services:
 
   sandbox:
     <<: *policyc
+    restart: on-failure  # the runner exits if it ever fails to wipe what a script left behind
     command: ["sandbox", "--proxy", "egress:3128"]
     environment:
       SANDBOX_TOKEN: ${SANDBOX_TOKEN:-demo-sandbox-token}
@@ -83,15 +84,23 @@ services:
       GATEWAY_TOKEN: ${GATEWAY_TOKEN:-lab-gateway-token}
     networks: [backend-net]
 
-  # Synthetic hospital services on the far side of the egress proxy.
-  fhir:
+  # Synthetic hospital services on the far side of the egress proxy: full patient records
+  # (the catalog's served_by), and lab results by accession number, which hold no PII.
+  fhir: &hospital-service
     image: python:3.13-slim
     command: ["python", "-m", "http.server", "80", "--directory", "/srv"]
     read_only: true
     volumes: ["./demo/fhir:/srv:ro"]
     networks:
       hospital-net:
-        aliases: [fhir.shfela.internal, labs.shfela.internal]
+        aliases: [fhir.shfela.internal]
+
+  labs:
+    <<: *hospital-service
+    volumes: ["./demo/labs:/srv:ro"]
+    networks:
+      hospital-net:
+        aliases: [labs.shfela.internal]
 
   demo:
     <<: *policyc
@@ -101,6 +110,7 @@ services:
       pep: {condition: service_healthy}
       egress: {condition: service_started}
       fhir: {condition: service_started}
+      labs: {condition: service_started}
     environment:
       PEP_URL: http://pep:8091
       AGENT_TOKEN: ${AGENT_TOKEN:-demo-agent-token}

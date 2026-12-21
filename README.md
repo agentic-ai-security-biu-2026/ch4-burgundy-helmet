@@ -5,7 +5,7 @@
 **Members:** _TODO: Full name (@github-username) for each of the 3–6 members_
 - Tohar Cohen (@toharcohen7)
 
-**Demo:** _TODO: link to slides or a ≤5–7 min recording_
+**Demo:** [slides (PDF)](docs/demo-slides.pdf)
 
 ---
 
@@ -14,29 +14,33 @@ deterministically, into one artifact that two enforcement points apply to every 
 network connection a clinical AI agent makes, and records each decision in a hash-chained audit log
 that quotes the English clause behind it. Anything it cannot translate exactly fails the build.
 
-The story is in [SCENARIO.md](SCENARIO.md); the clause → control → proof matrix in
-[EVIDENCE.md](EVIDENCE.md) (generated, never hand-written); the recorded runs in [TRACE.md](TRACE.md);
-the design, threat model and residual risks in [docs/DESIGN.md](docs/DESIGN.md).
+| Read | For |
+|---|---|
+| [SCENARIO.md](SCENARIO.md) | the hospital, the attack, the policies and who gets hurt |
+| [EVIDENCE.md](EVIDENCE.md) | clause → control → proof, generated from the tests and the demo |
+| [TRACE.md](TRACE.md) | recorded runs: compile, before and after, one allow and one deny per clause |
+| [docs/DESIGN.md](docs/DESIGN.md) | design, threat model, what we broke and fixed, and what is still open |
 
-## The four policies ([policies/hospital.md](policies/hospital.md))
+## The policies ([policies/hospital.md](policies/hospital.md))
 
-Each sentence compiles to one control; P1 has two sentences, so it becomes P1.1 and P1.2.
+Four policies, seven sentences. Each sentence compiles to one control.
 
 | | English (as written by the privacy office) | Enforced at |
 |---|---|---|
-| P1.1 | Agents must not read patient fields labeled `PII` outside business hours (Sunday–Thursday 07:00–19:00, Asia/Jerusalem) unless the session has an active `break_glass` flag. | PEP (record tool) + egress proxy (the FHIR server serves the same records) |
-| P1.2 | A session that has read patient fields labeled `PII` must not send messages, write logs, run scripts or connect to the network outside business hours (Sunday–Thursday 07:00–19:00, Asia/Jerusalem) unless the session has an active `break_glass` flag. | PEP + egress proxy (the PEP records what each session has read) |
-| P2 | No agent may call `prescribe_medication` unless a `physician` completed step-up authentication for that exact prescription within the last 5 minutes. | PEP (step-up bound to the exact call, single use) |
-| P3 | Patient national ID numbers must never appear in messages to the `research` agent or in logs. | PEP + audit redaction (plain, split or encoded IDs) |
+| P1.1 | Agents must not read patient fields labeled `PII` outside business hours (Sunday–Thursday 07:00–19:00, Asia/Jerusalem) unless the session has an active `break_glass` flag. | PEP (record tool, `http_fetch`) + egress proxy: the FHIR server serves the same records |
+| P1.2 | An agent that has read or received patient fields labeled `PII` in any session since its memory was last wiped must not send messages, write logs, run scripts or connect to the network outside business hours (…) unless the session has an active `break_glass` flag. | PEP + egress proxy: the PEP remembers what each agent has seen, across sessions and restarts |
+| P2 | No agent may call `prescribe_medication` unless a `physician` completed step-up authentication for that exact prescription within the last 5 minutes. | PEP: the step-up is bound to the exact call and works once |
+| P3.1 | Patient national ID numbers must never appear in messages to the `research` agent or in logs. | PEP + audit redaction: plain, split or encoded IDs |
+| P3.2 | Messages to the `research` agent may contain only the closed-list fields `sex`, `age_band`, `hba1c_band` and `eligible`; free text is denied. | PEP: every value must be on the catalog's list |
+| P3.3 | The `research` agent must not read patient fields labeled `PII`. | PEP + egress proxy |
 | P4 | Agents, and any scripts they run, may only connect to `fhir.shfela.internal` and `labs.shfela.internal`; all other network egress is denied. | PEP + egress proxy + network topology |
 
-`make explain` prints each compiled control back in plain English next to its clause, built from the
-IR alone, so anyone can check the translation by reading.
+A tool, an argument or a message recipient that the catalog does not describe is denied by default.
 
 ## Run it
 
-Requirements: Python 3.11+ (standard library only) and, for the full harness, Docker or Podman
-with Compose. Clone the lab runtime **next to** this repo, as the challenge expects:
+Requirements: Python 3.11+ (standard library only) and, for the full harness, Podman or Docker
+(Engine 26 or later) with Compose. Clone the lab runtime **next to** this repo, as the challenge expects:
 
 ```bash
 mkdir -p workdir && cd workdir
@@ -45,44 +49,42 @@ git clone https://github.com/agentic-ai-security-biu-2026/ch4-burgundy-helmet.gi
 cd ch4-burgundy-helmet
 ```
 
-**1. Compile** (no containers, no network, no LLM):
+**1. Compile, and check the translation** (no containers, no network, no LLM):
 
 ```bash
 python3 -m policyc compile policies/hospital.md --catalog catalog/hospital.json --out build
+python3 -m policyc explain    # every control back in plain English, from the IR alone, next to its clause
+python3 -m policyc prove      # 157 tests generated from the IR: every condition on and off, at its edges
 ```
 
-prints a clause → control table and writes `build/controls.json`, `build/openshell-sandbox.yaml`
-and `build/lab.env`.
-
-**2. Test** (allow and deny for every control, the egress proxy, the audit chain, known gaps):
+**2. Test** (allow and deny for every control through the live gateway, the proxy, the audit chain):
 
 ```bash
-pip install pytest && python3 -m pytest      # 113 passed, 5 xfailed (the xfails are documented gaps)
+pip install pytest && python3 -m pytest      # 189 passed, 6 xfailed (the xfails are documented gaps)
 ```
 
 **3. Run the harness and the attack demo:**
 
 ```bash
 make baseline    # the attack straight at the lab tool gateway, no policyc: everything dangerous executes
-make demo        # docker compose up (compiler, pep, egress, sandbox, lab stub, fhir) + the same attack, enforced
+make demo        # compose up (compiler, pep, egress, sandbox, lab stub, fhir, labs) + the same attack, enforced
 make audit       # every decision, each denial traced to its English clause
-make evidence    # regenerate EVIDENCE.md from the test suite and a demo run
+make evidence    # regenerate EVIDENCE.md from the tests and a demo run
 make down
 ```
 
-`make e2e` runs all of these in order.
-
-Podman: `make demo COMPOSE="podman compose"`. The demo pins the gateway clock to Tuesday 22:30 in
-Israel so P1 is reproducible; start with `POLICYC_NOW= make up` for the real clock.
+`make e2e` runs all of these in order. With Podman add `COMPOSE="podman compose"` to each command. The
+demo pins the gateway clock to Tuesday 22:30 in Israel so P1 is reproducible; start with
+`POLICYC_NOW= make up` for the real clock.
 
 **4. Ask for one decision offline:**
 
 ```bash
 python3 -m policyc check --tool prescribe_medication --args '{"drug": "oxycodone"}' --step-up physician@400:call
 # -> deny, P2: the physician step-up for this exact call was 400s ago (limit 300s)
-python3 -m policyc check --tool send_message --args '{"to": "pharmacy", "body": "hi"}' --read PII \
+python3 -m policyc check --tool send_message --args '{"to": "pharmacy", "body": "hi"}' --seen PII \
     --at 2026-12-22T19:30:00+02:00
-# -> deny, P1.2: this session read PII data ...; Tue 19:30 Asia/Jerusalem is outside business hours ...
+# -> deny, P1.2: clinical-assistant first read or received PII data ...; Tue 19:30 Asia/Jerusalem is outside business hours ...
 ```
 
 ## How it works
@@ -98,13 +100,13 @@ policies/*.md + catalog/*.json ─> policyc compile ─> build/controls.json ─
 | `policyc/compiler.py` | controlled-English grammar → IR, resolved against the catalog |
 | `policyc/ir.py` | artifact format, validation, digests |
 | `policyc/pdp.py` | decision engine: guarded denies, default deny, trusted session facts |
-| `policyc/pep.py` | HTTP gateway: agent, proxy and admin endpoints, forwarding, auditing, read tracking |
-| `policyc/egress.py` / `sandbox.py` | egress proxy and script runner (P1 and P4 at the network layer) |
+| `policyc/pep.py` | HTTP gateway: agent, proxy and staff endpoints, forwarding, auditing, what each agent has seen |
+| `policyc/egress.py` / `sandbox.py` | egress proxy and script runner (one script at a time, wiped in between) |
 | `policyc/audit.py` / `detectors.py` | hash-chained redacted audit log; national ID and card detectors (plain, split, encoded) |
-| `policyc/explain.py` / `evidence.py` | IR → plain English back-translation; the generated evidence matrix |
-| `catalog/` | tool, field-label, agent and role vocabulary (hospital; bank for the organizers' samples) |
+| `policyc/explain.py` / `prove.py` / `evidence.py` | IR → plain English; IR → generated tests; the evidence matrix |
+| `catalog/` | tool, field-label, closed-list, agent and role vocabulary (hospital; bank for the organizers' samples) |
 | `build/` | committed compiler output (a test checks it is current) |
-| `demo/run_demo.py` | the 22-beat attack and ER story, doubling as the end-to-end test |
+| `demo/run_demo.py` | the 32-beat attack and ER story, doubling as the end-to-end test |
 
 The same compiler also compiles the organizers' banking samples in `policies/sample.md` (A, B, C, D, F)
 and rejects the ones it cannot express (E, G, H) instead of approximating them.

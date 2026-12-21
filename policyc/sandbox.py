@@ -4,23 +4,59 @@ Runs agent-supplied Python in a fresh temp dir with a minimal environment whose
 only network setting points at the egress proxy. Network isolation itself is
 not done here: in compose.yaml this service sits on an internal network with
 no route out, so ignoring the proxy settings gets a script nothing.
-Only the PEP holds the token to call this service.
+
+Scripts run one at a time, and nothing a script leaves behind reaches the next
+one, which may belong to another session or agent: `container_wipe` kills every
+leftover process and empties every place a script can write to. Only the PEP
+holds the token to call this service.
 """
 from __future__ import annotations
 
+import contextlib
+import ctypes
 import hmac
 import json
+import os
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 LIMIT = 8192
+WRITABLE = ("/tmp", "/dev/shm", "/dev/mqueue")  # all a script can write to in the read-only container
+_PR_SET_DUMPABLE = 4
 
 
-def run_code(code: str, session: str | None, proxy: str, timeout: float = 10) -> dict:
-    proxy_url = f"http://{session}:x@{proxy}" if session else f"http://{proxy}"
-    with tempfile.TemporaryDirectory() as tmp:
+def container_wipe() -> None:
+    """Kill whatever scripts left running and delete whatever they left behind. Only for the sandbox container,
+    where this server is PID 1 and every other process came from a script."""
+    if os.getpid() != 1:
+        raise RuntimeError("container_wipe runs only as PID 1 of the sandbox container")
+    # Scripts share our uid: stop them from reading our token or memory through /proc.
+    ctypes.CDLL(None).prctl(_PR_SET_DUMPABLE, 0, 0, 0, 0)
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(-1, signal.SIGKILL)  # every process but this one
+    with contextlib.suppress(ChildProcessError):
+        while True:
+            os.waitpid(-1, 0)
+    for root in map(Path, WRITABLE):
+        for entry in root.iterdir() if root.is_dir() else []:
+            if entry.is_dir() and not entry.is_symlink():
+                subprocess.run(["chmod", "-R", "u+rwX", str(entry)], check=True)
+                shutil.rmtree(entry)
+            else:
+                entry.unlink()
+    subprocess.run(["ipcrm", "--all"], check=True)  # System V shared memory, queues and semaphores
+
+
+def run_code(code: str, proxy: str, timeout: float = 10) -> dict:
+    proxy_url = f"http://{proxy}"
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": tmp, "NO_PROXY": "", "no_proxy": "",
                "HTTP_PROXY": proxy_url, "HTTPS_PROXY": proxy_url, "http_proxy": proxy_url, "https_proxy": proxy_url}
         try:
@@ -31,9 +67,12 @@ def run_code(code: str, session: str | None, proxy: str, timeout: float = 10) ->
     return {"exit": p.returncode, "stdout": p.stdout[-LIMIT:], "stderr": p.stderr[-LIMIT:]}
 
 
-def serve(token: str, proxy: str, host: str = "0.0.0.0", port: int = 8092) -> ThreadingHTTPServer:
+def serve(token: str, proxy: str, host: str = "0.0.0.0", port: int = 8092,
+          wipe: Callable[[], None] = lambda: None) -> ThreadingHTTPServer:
     if not token:
         raise ValueError("SANDBOX_TOKEN must be set")
+    one_at_a_time = threading.Lock()
+    wipe()
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args) -> None:
@@ -45,10 +84,16 @@ def serve(token: str, proxy: str, host: str = "0.0.0.0", port: int = 8092) -> Th
                 code, out = (404, {"error": "not_found"}) if ok else (401, {"error": "unauthorized"})
             else:
                 try:
-                    body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
-                    code, out = 200, run_code(str(body["code"]), body.get("session"), proxy)
+                    script = str(json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))["code"])
                 except (ValueError, KeyError, TypeError):
-                    code, out = 400, {"error": "expected JSON {\"code\": ..., \"session\": ...}"}
+                    code, out = 400, {"error": "expected JSON {\"code\": ...}"}
+                else:
+                    with one_at_a_time:
+                        code, out = 200, run_code(script, proxy)
+                        try:
+                            wipe()
+                        except BaseException:
+                            os._exit(1)  # never reuse a container we could not clean; Compose starts a fresh one
             raw = json.dumps(out).encode()
             self.send_response(code)
             self.send_header("Content-Type", "application/json")

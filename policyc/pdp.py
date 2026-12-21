@@ -2,22 +2,25 @@
 
 Semantics (see policyc/ir.py): a control denies when its tool and agent match,
 every `when` condition holds and no `unless` exception holds. Denies override
-everything. Tools missing from the artifact are denied by default. Session
-facts (step-ups, flags, approvals, what the session has read) come only from
-the trusted control plane and the PEP itself, never from the agent's request.
+everything. Tools, arguments and message recipients that the catalog does not
+describe are denied by default, and so are URLs that another parser could read
+differently. Session facts (step-ups, flags, approvals, what
+the agent has seen) come only from the trusted control plane and the PEP
+itself, never from the agent's request.
 """
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
-from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from . import ir
 from .detectors import scan
 
 _HOST = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*")
+# Parsers disagree about userinfo, backslashes, spaces and a '?' or '#' right after the host, so none may appear.
+_URL = re.compile(r"https?://(?P<host>[a-z0-9.-]+)(?::\d{1,5})?(?:/[!-\[\]-~]*)?", re.I | re.A)
 
 
 @dataclass
@@ -29,7 +32,7 @@ class Session:
     step_ups: list[dict] = field(default_factory=list)
     flags: dict[str, dict] = field(default_factory=dict)  # name -> {"by", "reason", "at", "expires"}
     approvals: list[dict] = field(default_factory=list)  # {"tool", "args_sha256", "by", "at", "used"}
-    reads: dict[str, dict] = field(default_factory=dict)  # data label -> {"at", "via"} of the first read
+    seen: dict[str, dict] = field(default_factory=dict)  # data label -> {"at", "via"}; shared by the agent's sessions
 
 
 @dataclass
@@ -49,15 +52,15 @@ def _deny(control: str, reason: str) -> Decision:
 
 
 def _host(spec: dict, args: dict) -> str | None:
+    """The host a call connects to; None unless every parser would read the same one."""
     value = args.get(spec.get("host_arg", ""))
     if not isinstance(value, str):
         return None
-    try:
-        host = urlsplit(value).hostname if spec.get("host_arg_is_url") else value
-    except ValueError:
-        return None
-    host = (host or "").lower().rstrip(".")
-    return host if _HOST.fullmatch(host) else None  # anything odd is treated as "not allowlisted"
+    if spec.get("host_arg_is_url"):
+        url = _URL.fullmatch(value)
+        value = url["host"] if url else ""
+    host = value.lower().rstrip(".")
+    return host if _HOST.fullmatch(host) else None
 
 
 def _requested_fields(spec: dict, args: dict) -> tuple[list[str], str]:
@@ -71,12 +74,53 @@ def _requested_fields(spec: dict, args: dict) -> tuple[list[str], str]:
     return requested, ""
 
 
-def labels_read(artifact: dict, tool: str, args: object) -> set[str]:
-    """Data labels an allowed call reads: the labels of the fields it requests, or every label of
-    the records served by the host it connects to (a whole-record read)."""
-    spec = artifact["tools"].get(tool, {})
-    if not isinstance(args, dict):
-        return set()
+def _recipients(spec: dict, args: dict) -> list:
+    to = args.get(spec["recipient_arg"])
+    return to if isinstance(to, list) else [to]
+
+
+def _undeclared(artifact: dict, tool: str, spec: dict, args: dict) -> str | None:
+    """Why the call goes beyond the catalog: no policy can reason about an argument, recipient or address it lacks."""
+    if extra := sorted(set(args) - set(spec["args"])):
+        return f"argument(s) {extra} of {tool!r} are not in the compiled catalog (deny by default)"
+    if spec.get("recipient_arg"):
+        to = _recipients(spec, args)
+        if not to or any(r not in artifact["agents"] or to.count(r) > 1 for r in to):
+            return f"{tool!r} is not addressed to distinct agents in the compiled catalog (deny by default)"
+    if spec.get("host_arg") and _host(spec, args) is None:
+        return f"the destination of {tool!r} is not a plain host or http(s) URL (deny by default)"
+    return None
+
+
+def _outside_lists(spec: dict, args: dict, fields: dict[str, list[str]]) -> str | None:
+    """Why the content is not a record made only of closed-list fields; None if it is."""
+    content = args.get(spec["content_arg"])
+    if not isinstance(content, dict) or not content:
+        return "the content is free text, not a record of closed-list fields"
+    for name, value in content.items():
+        if name not in fields:
+            return f"the content has a field other than {', '.join(fields)}"
+        if value not in fields[name]:
+            return f"the value of {name} is not on its closed list ({', '.join(fields[name])})"
+    return None
+
+
+def exposes(artifact: dict, tool: str, args: dict, session: Session) -> dict[str, list[str]]:
+    """{agent: data labels} an allowed call shows to agents: to the caller, what the call reads; to every
+    recipient of a message, whatever the caller has seen, unless the message holds closed-list fields only."""
+    spec = artifact["tools"][tool]
+    shown: dict[str, list[str]] = {}
+    if labels := _labels_read(artifact, spec, args):
+        shown[session.agent] = sorted(labels)
+    if spec["kind"] == "message" and spec.get("recipient_arg") and session.seen:
+        rules = [c for ctl in artifact["controls"] for c in ctl["when"] if c["type"] == "outside_closed_lists"]
+        if all(_outside_lists(spec, args, c["fields"]) for c in rules):
+            shown |= {r: sorted(session.seen) for r in _recipients(spec, args)}
+    return shown
+
+
+def _labels_read(artifact: dict, spec: dict, args: dict) -> set[str]:
+    """Labels of the fields a call requests, or of the records served by the host it connects to."""
     labels: set[str] = set()
     if spec.get("fields"):
         fields, _ = _requested_fields(spec, args)
@@ -88,20 +132,7 @@ def labels_read(artifact: dict, tool: str, args: object) -> set[str]:
     return labels
 
 
-def _sinks(spec: dict, args: dict) -> set[str]:
-    """Where a call sends its content. A recipient we cannot read counts as every sink ("*")."""
-    if spec.get("kind") == "log":
-        return {"log"}
-    if spec.get("kind") != "message":
-        return set()
-    to = args.get(spec.get("recipient_arg", ""))
-    recipients = to if isinstance(to, list) else [to]
-    if not recipients or not all(isinstance(r, str) for r in recipients):
-        return {"*"}
-    return {"agent:" + r.strip().lower() for r in recipients}
-
-
-def _when(c: dict, spec: dict, args: dict, session: Session | None, now: float) -> tuple[bool, str]:
+def _when(c: dict, spec: dict, args: dict, session: Session, now: float) -> tuple[bool, str]:
     kind = c["type"]
     if kind == "outside_hours":
         local = datetime.fromtimestamp(now, ZoneInfo(c["tz"]))
@@ -117,17 +148,21 @@ def _when(c: dict, spec: dict, args: dict, session: Session | None, now: float) 
         requested, note = _requested_fields(spec, args)
         hit = sorted(set(requested) & set(c["fields"]))
         return bool(hit), f"requests {c['label']} field(s) {hit}{note}"
-    if kind == "session_has_read":
-        if session is None:
-            return True, f"no session, so it may have read {c['label']} data (fail-safe)"
-        read = session.reads.get(c["label"])
-        if not read:
-            return False, f"this session has not read {c['label']} data"
-        return True, f"this session read {c['label']} data {round(now - read['at'])}s ago (via {read['via']})"
+    if kind == "agent_has_seen":
+        seen = session.seen.get(c["label"])
+        return bool(seen), seen and (f"{session.agent} first read or received {c['label']} data "
+                                     f"{round(now - seen['at'])}s ago (via {seen['via']})")
     if kind == "sink_in":
-        sinks = _sinks(spec, args)
-        hit = sorted(sinks & set(c["sinks"])) or (sorted(c["sinks"]) if "*" in sinks else [])
-        return bool(hit), f"destination is {', '.join(hit or sorted(sinks))}"
+        if spec["kind"] == "log":
+            hit = [s for s in c["sinks"] if s == "log"]
+        elif spec.get("recipient_arg"):
+            hit = sorted({f"agent:{r}" for r in _recipients(spec, args)} & set(c["sinks"]))
+        else:
+            hit = c["sinks"]  # the catalog cannot say who receives it, so it may be anyone
+        return bool(hit), f"destination is {', '.join(hit)}"
+    if kind == "outside_closed_lists":
+        problem = _outside_lists(spec, args, c["fields"])
+        return problem is not None, problem or ""
     if kind == "content_matches":
         hits = scan(c["detector"], args)
         hows = sorted({h.how for h in hits})
@@ -135,7 +170,7 @@ def _when(c: dict, spec: dict, args: dict, session: Session | None, now: float) 
             f" ({', '.join(hows)})" if hows and hows != ["plain"] else "")
     if kind == "host_not_in":
         host = _host(spec, args)
-        return host not in c["hosts"], f"host {host or '<unparseable>'!r} is not on the allowlist"
+        return host not in c["hosts"], f"host {host!r} is not on the allowlist"
     raise ValueError(f"unknown condition {kind!r}")  # unreachable for a validated artifact
 
 
@@ -168,12 +203,9 @@ def _step_up(c: dict, tool: str, args: dict, session: Session, now: float) -> tu
     return None, None, f"no {who} step-up on this session"
 
 
-def _unless(c: dict, tool: str, args: dict, session: Session | None,
-            now: float) -> tuple[dict | None, dict | None, str]:
+def _unless(c: dict, tool: str, args: dict, session: Session, now: float) -> tuple[dict | None, dict | None, str]:
     """Return (detail, single-use record to consume, why_not). A detail means the exception holds."""
     kind = c["type"]
-    if session is None:
-        return None, None, f"no session, so no {kind} exception"
     if kind == "step_up":
         return _step_up(c, tool, args, session, now)
     if kind == "session_flag":
@@ -190,18 +222,18 @@ def _unless(c: dict, tool: str, args: dict, session: Session | None,
     raise ValueError(f"unknown exception {kind!r}")
 
 
-def decide(artifact: dict, tool: str, args: object, session: Session | None, now: float,
-           agent: str | None = None) -> Decision:
+def decide(artifact: dict, tool: str, args: object, session: Session, now: float) -> Decision:
     spec = artifact["tools"].get(tool)
     if spec is None:
         return _deny("DEFAULT", f"tool {tool!r} is not in the compiled catalog (deny by default)")
     if not isinstance(args, dict):
-        return _deny("MALFORMED", "args must be a JSON object")
-    agent = session.agent if session else agent
+        return _deny("DEFAULT", "args must be a JSON object")
+    if problem := _undeclared(artifact, tool, spec, args):
+        return _deny("DEFAULT", problem)
     denials, exceptions, consume = [], [], []
     for ctl in artifact["controls"]:
         agents = ctl["match"].get("agents", ["*"])
-        if tool not in ctl["match"]["tools"] or ("*" not in agents and agent not in agents):
+        if tool not in ctl["match"]["tools"] or ("*" not in agents and session.agent not in agents):
             continue
         reasons = []
         for c in ctl["when"]:

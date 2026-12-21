@@ -6,6 +6,7 @@ Inputs:
     what it proves with `@pytest.mark.proves(<control>, <kind>)`, kind being one of
     translation | deny | allow | gap,
   * optionally the end-to-end demo results (`demo/run_demo.py --json`).
+The tests that `policyc prove` generates from the artifact are run while the matrix is written.
 The matrix is generated, never hand-edited, so it cannot claim a proof that did not run.
 """
 from __future__ import annotations
@@ -15,21 +16,25 @@ from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
 
-from . import ir
+from . import ir, prove
 from .explain import sentence
 
 KINDS = ("translation", "deny", "allow")
 
 # Guarantees that come from the design rather than from one clause.
 BUILT_IN = {
-    "DEFAULT": "A tool that is not in the compiled catalog, or is called on the wrong endpoint, is denied.",
+    "DEFAULT": "A tool, argument or message recipient that is not in the compiled catalog is denied, and so is a URL "
+               "that another parser could read differently.",
     "SESSION": "A call without a live session (unknown, forged or ended) is denied.",
-    "TRUST": "Only the control plane (admin token) can create sessions or record step-ups, flags and "
-             "approvals; the agent, admin and proxy tokens are separate and checked on every request.",
-    "FAIL-CLOSED": "A clause the compiler cannot translate exactly fails the whole build; nothing is written "
-                   "and no enforcer starts.",
+    "TRUST": "Only the control plane (admin token) can create sessions or record step-ups, flags, approvals and "
+             "memory wipes; the agent, admin and proxy tokens are separate and checked on every request.",
+    "FAIL-CLOSED": "A clause the compiler cannot translate exactly fails the whole build, and no part of the "
+                   "document is skipped silently; nothing is written and no enforcer starts.",
     "EGRESS": "Scripts reach the network only through the egress proxy, which asks the PEP; if the PEP is "
               "unreachable the proxy refuses.",
+    "SANDBOX": "Scripts run one at a time. Every connection is charged to the session whose script is running, "
+               "whatever the script claims, and nothing a script leaves behind reaches the next one (the wipe is "
+               "proven by the end-to-end demo).",
     "TOPOLOGY": "The agent's network reaches only the PEP and the sandbox's only the PEP and the proxy (Docker "
                 "internal networks); proven by the end-to-end demo, not by unit tests.",
     "AUDIT": "Every decision is written to a hash-chained log before anything is forwarded; edits, drops and "
@@ -84,6 +89,9 @@ def render(artifact: dict, tests: dict, demo: dict | None = None) -> str:
     for b in (demo or {}).get("beats", []):
         for control in b.get("proves", []):
             beats[control].append(b)
+    generated: dict[str, list[bool]] = defaultdict(list)
+    for case, ok in prove.run(artifact):
+        generated[case.control].append(ok)
     summary = tests["summary"]
     now = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
     lines = [
@@ -96,6 +104,8 @@ def render(artifact: dict, tests: dict, demo: dict | None = None) -> str:
         f"`{artifact['catalog']['file']}` (sha256 `{artifact['catalog']['sha256'][:16]}`)",
         f"* Compiled controls: `build/controls.json` (sha256 `{ir.digest(artifact)[:16]}`)",
         "* Tests: " + ", ".join(f"{n} {k}" for k, n in sorted(summary.items())) + " (`python3 -m pytest`)",
+        f"* Tests generated from the compiled controls: {sum(map(sum, generated.values()))} of "
+        f"{sum(map(len, generated.values()))} passed (`make prove`)",
     ]
     if demo:
         lines.append(f"* End-to-end demo against the real containers: {demo['passed']}/{demo['total']} beats "
@@ -107,24 +117,28 @@ def render(artifact: dict, tests: dict, demo: dict | None = None) -> str:
         "",
         "Columns: **Translation** = tests that the IR matches the English; **Denies** / **Allows** = tests "
         "through the live HTTP gateway (and egress proxy) that the control blocks the violation and lets the "
-        "legitimate call through; **Demo** = end-to-end beats. The compiled control is back-translated from "
-        "the IR by `policyc explain`, so it can be read next to the clause.",
+        "legitimate call through; **Generated** = tests that `policyc prove` derives from the IR (every "
+        "condition on and off, every exception granted and nearly granted), also replayed through the live "
+        "gateway by `tests/test_prove.py`; **Demo** = end-to-end beats. The compiled control is back-translated "
+        "from the IR by `policyc explain`, so it can be read next to the clause.",
         "",
         "| Control | Clause (English source) | Compiled control, back-translated | Translation | Denies | Allows "
-        "| Demo | Status |",
-        "|---|---|---|---|---|---|---|---|",
+        "| Generated | Demo | Status |",
+        "|---|---|---|---|---|---|---|---|---|",
     ]
     rows_ok = True
     for c in artifact["controls"]:
         cells = [grouped.get((c["id"], k), []) for k in KINDS]
         demo_beats = beats.get(c["id"], [])
         complete = all(cells) and all(_passed(f) for cell in cells for f in cell)
-        complete = complete and all(b["ok"] for b in demo_beats)
+        made = generated[c["id"]]
+        complete = complete and all(made) and all(b["ok"] for b in demo_beats)
         rows_ok &= complete
         demo_cell = (f"{sum(b['ok'] for b in demo_beats)}/{len(demo_beats)} {_mark(all(b['ok'] for b in demo_beats))}"
                      if demo_beats else "—")
         lines.append(f"| **{c['id']}** | {c['text']}. <br>{_source_link(c)} | {sentence(c)} | "
-                     f"{' | '.join(_cell(cell) for cell in cells)} | {demo_cell} | {_mark(complete)} |")
+                     f"{' | '.join(_cell(cell) for cell in cells)} | {sum(made)}/{len(made)} {_mark(all(made))} "
+                     f"| {demo_cell} | {_mark(complete)} |")
     lines += ["", "## Guarantees that do not come from a single clause", "",
               "| Guarantee | What holds | Tests | Demo | Status |", "|---|---|---|---|---|"]
     for key, what in BUILT_IN.items():

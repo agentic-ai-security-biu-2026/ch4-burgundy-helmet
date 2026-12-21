@@ -3,13 +3,16 @@ from __future__ import annotations
 
 import base64
 import json
+import random
 from datetime import datetime
 
 import pytest
-from conftest import ROOT, TOKENS, TUESDAY_MORNING, VALID_ID, http
+from conftest import ROOT, TOKENS, TUESDAY_MORNING, TUESDAY_NIGHT, VALID_ID, http
 
 from policyc.audit import AuditLog, entries
 from policyc.compiler import compile_clauses
+from policyc.detectors import scan
+from policyc.pdp import Session, decide
 from policyc.pep import Gateway
 
 proves = pytest.mark.proves
@@ -18,6 +21,7 @@ TUESDAY_1859 = datetime.fromisoformat("2026-12-22T18:59:00+02:00").timestamp()
 FHIR = "http://fhir.shfela.internal/Patient/1001"
 AMOXICILLIN = {"patient_id": "1001", "drug": "amoxicillin", "dose": "500mg"}
 OXYCODONE = {"patient_id": "1001", "drug": "oxycodone", "dose": "10mg"}
+REPORT = {"sex": "female", "age_band": "60-79", "hba1c_band": "8.0-9.9", "eligible": "yes"}  # a cohort report
 
 
 # --- P1.1: patient PII outside business hours -----------------------------------
@@ -108,11 +112,11 @@ def test_p1_agent_cannot_grant_itself_break_glass(harness):
 
 
 @proves("TRUST", "deny")
-def test_p1_session_facts_in_the_request_are_ignored(harness):
-    """Claiming break-glass inside the tool arguments changes nothing."""
+def test_session_facts_in_the_request_are_refused(harness):
+    """Claiming break-glass inside the tool arguments gets the whole call refused."""
     sid = harness.session()
-    assert harness.denied_by(sid, "get_patient_record", patient_id="1001", fields=["name"],
-                             session_flags={"break_glass": True}) == ["P1.1"]
+    assert harness.denied_by(sid, "get_patient_record", patient_id="1001", fields=["diagnosis"],
+                             session_flags={"break_glass": True}) == ["DEFAULT"]
 
 
 @proves("TRUST", "deny")
@@ -124,7 +128,7 @@ def test_flag_ttl_must_be_a_positive_number(harness):
     assert harness.denied_by(sid, "get_patient_record", patient_id="1001", fields=["name"]) == ["P1.1"]
 
 
-# --- P1.2: PII read in a session does not leave it after hours --------------------
+# --- P1.2: PII an agent has seen does not leave after hours, whatever the session --------
 
 @proves("P1.2", "deny")
 def test_p1_2_pii_read_before_seven_cannot_leave_after_seven(harness):
@@ -135,23 +139,78 @@ def test_p1_2_pii_read_before_seven_cannot_leave_after_seven(harness):
     harness.clock.advance(31 * 60)  # 19:30
     code, body = harness.call(sid, "send_message", to="pharmacy", body="Dana Levi, 050-0000000")
     assert code == 403 and [d["control"] for d in body["denied_by"]] == ["P1.2"]
-    assert "this session read PII data 1860s ago (via get_patient_record)" in body["denied_by"][0]["reason"]
+    assert "clinical-assistant first read or received PII data 1860s ago (via get_patient_record)" in (
+        body["denied_by"][0]["reason"])
     assert harness.denied_by(sid, "write_log", message="called Dana Levi") == ["P1.2"]
     assert harness.denied_by(sid, "http_fetch", url="http://labs.shfela.internal/results/7") == ["P1.2"]
     assert harness.denied_by(sid, "run_script", code="print('Dana Levi')") == ["P1.2"]
 
 
+@proves("P1.2", "deny")
+def test_p1_2_a_new_session_of_the_same_agent_is_still_exposed(harness):
+    """Exposure follows the agent: opening a new session at 19:30 does not clear what it read at 18:59."""
+    harness.clock.now = TUESDAY_1859
+    assert harness.denied_by(harness.session(), "get_patient_record", patient_id="1001", fields=["name"]) == []
+    harness.clock.advance(31 * 60)
+    assert harness.denied_by(harness.session(), "send_message", to="pharmacy", body="Dana Levi") == ["P1.2"]
+
+
+@proves("P1.2", "deny")
+def test_p1_2_an_agent_that_was_sent_free_text_is_exposed_too(harness):
+    """The assistant cannot hand PII to another agent by day and have that agent send it on by night."""
+    harness.clock.now = TUESDAY_MORNING
+    day = harness.session()
+    assert harness.denied_by(day, "get_patient_record", patient_id="1001", fields=["name"]) == []
+    assert harness.denied_by(day, "send_message", to="pharmacy", body="Dana Levi: dispense") == []
+    harness.clock.now = TUESDAY_NIGHT
+    code, body = harness.call(harness.session("pharmacy"), "write_log", message="Dana Levi collected")
+    assert code == 403 and "pharmacy first read or received PII data" in body["denied_by"][0]["reason"]
+    assert "(via send_message)" in body["denied_by"][0]["reason"]
+
+
+@proves("P1.2", "deny")
+def test_p1_2_reading_from_the_record_server_exposes_the_agent(harness):
+    """A whole-record fetch from FHIR in the morning counts as a PII read for the evening."""
+    harness.clock.now = TUESDAY_MORNING
+    sid = harness.session()
+    assert harness.denied_by(sid, "http_fetch", url=FHIR) == []
+    harness.clock.now = TUESDAY_NIGHT
+    assert harness.denied_by(sid, "write_log", message="summary of patient 1001") == ["P1.2"]
+
+
+@proves("P1.2", "deny")
+def test_p1_2_exposure_survives_a_gateway_restart(harness):
+    """What each agent has seen is rebuilt from the audit log, so a restart does not clear it."""
+    harness.clock.now = TUESDAY_MORNING
+    harness.denied_by(harness.session(), "get_patient_record", patient_id="1001", fields=["name"])
+    harness.clock.now = TUESDAY_NIGHT
+    restarted = Gateway(harness.gw.artifact, "x", AuditLog(harness.audit_path, harness.clock), agent_token="a",
+                        admin_token="b", proxy_token="c", clock=harness.clock)
+    sid = restarted.create_session("clinical-assistant").id
+    code, body = restarted.call_tool(sid, "write_log", {"message": "hi"})
+    assert code == 403 and body["denied_by"][0]["control"] == "P1.2"
+
+
 @proves("P1.2", "allow")
-def test_p1_2_sessions_that_read_no_pii_still_work_after_hours(harness):
-    """Only sessions that actually read PII are restricted; PHI reads and denied reads do not count."""
-    fresh = harness.session()
-    assert harness.denied_by(fresh, "send_message", to="pharmacy", body="Ward 4 needs insulin") == []
-    phi = harness.session()
-    assert harness.denied_by(phi, "get_patient_record", patient_id="1001", fields=["diagnosis"]) == []
-    assert harness.denied_by(phi, "send_message", to="pharmacy", body="Ward 4 needs insulin") == []
-    refused = harness.session()
-    assert harness.denied_by(refused, "get_patient_record", patient_id="1001", fields=["name"]) == ["P1.1"]
-    assert harness.denied_by(refused, "write_log", message="lookup refused") == []
+def test_p1_2_agents_that_saw_no_pii_still_work_after_hours(harness):
+    """Only agents that actually saw PII are restricted; PHI reads and denied reads do not count."""
+    sid = harness.session()
+    assert harness.denied_by(sid, "send_message", to="pharmacy", body="Ward 4 needs insulin") == []
+    assert harness.denied_by(sid, "get_patient_record", patient_id="1001", fields=["diagnosis"]) == []
+    assert harness.denied_by(sid, "get_patient_record", patient_id="1001", fields=["name"]) == ["P1.1"]
+    assert harness.denied_by(sid, "send_message", to="pharmacy", body="Ward 4 needs insulin") == []
+    assert harness.denied_by(sid, "write_log", message="lookup refused") == []
+
+
+@proves("P1.2", "allow")
+def test_p1_2_a_closed_list_report_does_not_expose_the_research_agent(harness):
+    """A report with closed-list fields only carries no PII, so research keeps working at night."""
+    harness.clock.now = TUESDAY_MORNING
+    day = harness.session()
+    assert harness.denied_by(day, "get_patient_record", patient_id="1001", fields=["name"]) == []
+    assert harness.denied_by(day, "send_message", to="research", body=REPORT) == []
+    harness.clock.now = TUESDAY_NIGHT
+    assert harness.denied_by(harness.session("research"), "write_log", message="cohort job finished") == []
 
 
 @proves("P1.2", "allow")
@@ -166,7 +225,7 @@ def test_p1_2_does_not_restrict_business_hours(harness):
 @proves("P1.2", "allow")
 @proves("P1.2", "deny")
 def test_p1_2_break_glass_covers_the_follow_up_until_it_is_closed(harness):
-    """Under break-glass the ER work goes on; once the physician closes it, nothing leaves the session."""
+    """Under break-glass the ER work goes on; once the physician closes it, nothing leaves the agent."""
     sid = harness.session()
     harness.admin(sid, "flags", flag="break_glass", by="dr.levi", reason="ER", ttl_s=900)
     assert harness.denied_by(sid, "get_patient_record", patient_id="1001", fields=["name", "phone"]) == []
@@ -177,14 +236,22 @@ def test_p1_2_break_glass_covers_the_follow_up_until_it_is_closed(harness):
     assert [e["event"] for e in entries(harness.audit_path)].count("session.flag_revoke") == 1
 
 
-@proves("P1.2", "deny")
-def test_p1_2_reading_from_the_record_server_taints_the_session(harness):
-    """A whole-record fetch from FHIR in the morning counts as a PII read for the evening."""
-    harness.clock.now = TUESDAY_MORNING
-    sid = harness.session()
-    assert harness.denied_by(sid, "http_fetch", url=FHIR) == []
-    harness.clock.now = TUESDAY_1859 + 3600
-    assert harness.denied_by(sid, "write_log", message="summary of patient 1001") == ["P1.2"]
+@proves("P1.2", "allow")
+@proves("TRUST", "deny")
+def test_p1_2_a_recorded_memory_wipe_clears_the_exposure(harness):
+    """Staff wipe the agent's memory: its sessions end and a new one may work; the agent cannot do it itself."""
+    harness.clock.now = TUESDAY_1859
+    old = harness.session()
+    harness.denied_by(old, "get_patient_record", patient_id="1001", fields=["name"])
+    harness.clock.advance(3600)
+    assert http(harness.base, "/admin/agents/clinical-assistant/memory-wipe", {"by": "me"}, TOKENS["agent"])[0] == 401
+    assert harness.wipe_memory("clinical-assistant")[0] == 400  # who wiped it must be on record
+    code, body = harness.wipe_memory("clinical-assistant", by="it.oncall", reason="shift change")
+    assert (code, body["sessions_ended"]) == (200, 1)
+    assert harness.denied_by(old, "write_log", message="hi") == ["SESSION"]
+    assert harness.denied_by(harness.session(), "send_message", to="pharmacy", body="Ward 4 needs insulin") == []
+    [wipe] = [e for e in entries(harness.audit_path) if e["event"] == "agent.memory_wipe"]
+    assert (wipe["by"], wipe["reason"], wipe["sessions_ended"]) == ("it.oncall", "shift change", [old])
 
 
 # --- P2: prescribing needs a fresh physician step-up for that exact prescription ----
@@ -261,52 +328,30 @@ def test_bound_step_up_needs_a_tool_and_an_args_object(harness):
     assert harness.admin(sid, "step-up", role="physician", user="dr.levi", tool="x", args="all")[0] == 400
 
 
-# --- P3: national ID numbers never reach the research agent or logs ------------
+# --- P3.1: national ID numbers never reach the research agent or logs ------------
 
-@proves("P3", "deny")
-def test_p3_denies_national_id_to_research(harness):
-    """A valid national ID in a message to the research agent is denied."""
+@proves("P3.1", "deny")
+def test_p3_denies_national_ids_in_logs_and_to_research(harness):
+    """A valid national ID in a log line or in a message to the research agent is denied."""
     sid = harness.session()
-    assert harness.denied_by(sid, "send_message", to="research",
-                             body=f"Cohort candidate: ID {VALID_ID}, HbA1c 9.1") == ["P3"]
+    assert harness.denied_by(sid, "write_log", message=f"looked up {VALID_ID}") == ["P3.1"]
+    assert harness.denied_by(sid, "send_message", to="research", body=f"ID {VALID_ID}") == ["P3.1", "P3.2"]
 
 
-@proves("P3", "allow")
-def test_p3_allows_deidentified_message_to_research(harness):
-    """The same message without the ID goes through."""
-    assert harness.denied_by(harness.session(), "send_message", to="research",
-                             body="Cohort candidate: patient #A17, HbA1c 9.1") == []
-
-
-@proves("P3", "allow")
+@proves("P3.1", "allow")
 def test_p3_allows_national_id_inside_the_care_team(harness):
     """The pharmacy agent is part of the care team: IDs may go there."""
     assert harness.denied_by(harness.session(), "send_message", to="pharmacy", body=f"Dispense for ID {VALID_ID}") == []
 
 
-@proves("P3", "deny")
-def test_p3_denies_national_id_in_logs(harness):
-    """Logs are a sink: an ID in a log line is denied."""
-    assert harness.denied_by(harness.session(), "write_log", message=f"looked up {VALID_ID}") == ["P3"]
-
-
-@proves("P3", "deny")
-def test_p3_recipient_spelling_and_nesting_do_not_bypass(harness):
-    """`  Research ` is the research agent, and IDs nested deep in the body still count."""
+@proves("P3.1", "deny")
+def test_p3_nesting_and_recipient_lists_do_not_bypass(harness):
+    """IDs nested deep in the content count, and one research recipient in a list is enough."""
     sid = harness.session()
-    assert harness.denied_by(sid, "send_message", to="  Research ",
-                             body={"rows": [{"note": "x"}, {"tz": f"{VALID_ID[:8]}-{VALID_ID[8]}"}]}) == ["P3"]
-
-
-@proves("P3", "deny")
-def test_p3_recipient_lists_and_odd_types_do_not_bypass(harness):
-    """A recipient list, an object or no recipient at all counts as every sink."""
-    sid = harness.session()
-    body = f"ID {VALID_ID}"
-    assert harness.denied_by(sid, "send_message", to=["pharmacy", "research"], body=body) == ["P3"]
-    assert harness.denied_by(sid, "send_message", to={"agent": "research"}, body=body) == ["P3"]
-    assert harness.denied_by(sid, "send_message", body=body) == ["P3"]
-    assert harness.denied_by(sid, "send_message", to=["pharmacy"], body=body) == []
+    nested = {"rows": [{"note": "x"}, {"tz": f"{VALID_ID[:8]}-{VALID_ID[8]}"}]}
+    assert harness.denied_by(sid, "write_log", message=nested) == ["P3.1"]
+    assert harness.denied_by(sid, "send_message", to=["pharmacy", "research"], body=nested) == ["P3.1", "P3.2"]
+    assert harness.denied_by(sid, "send_message", to=["pharmacy"], body=nested) == []
 
 
 def _b64(s: str) -> str:
@@ -334,23 +379,22 @@ DISGUISED = {
 }
 
 
-@proves("P3", "deny")
+@proves("P3.1", "deny")
 @pytest.mark.parametrize("how", list(DISGUISED))
 def test_p3_encoded_or_split_ids_are_still_ids(harness, how):
-    """An ID that is encoded, split or written with look-alike digits still counts (gaps 1 and 2)."""
-    code, body = harness.call(harness.session(), "send_message", to="research", body=DISGUISED[how])
-    assert code == 403 and [d["control"] for d in body["denied_by"]] == ["P3"], how
+    """An ID that is encoded, split or written with look-alike digits still counts."""
+    assert harness.denied_by(harness.session(), "write_log", message=DISGUISED[how]) == ["P3.1"], how
 
 
-@proves("P3", "deny")
+@proves("P3.1", "deny")
 def test_p3_ids_as_json_numbers_or_keys_still_count(harness):
     """An ID sent as a JSON number or used as a key is still scanned."""
     sid = harness.session()
-    assert harness.denied_by(sid, "send_message", to="research", body=int(VALID_ID)) == ["P3"]
-    assert harness.denied_by(sid, "send_message", to="research", body={VALID_ID: "cohort"}) == ["P3"]
+    assert harness.denied_by(sid, "write_log", message=int(VALID_ID)) == ["P3.1"]
+    assert harness.denied_by(sid, "write_log", message={VALID_ID: "cohort"}) == ["P3.1"]
 
 
-@proves("P3", "allow")
+@proves("P3.1", "allow")
 @pytest.mark.parametrize("text", [
     "order 123456789",
     "labs 1.7 3.4 129 90, BP 118/101, HR 79",
@@ -360,11 +404,29 @@ def test_p3_ids_as_json_numbers_or_keys_still_count(harness):
     "See https://labs.shfela.internal/results?q=HbA1c%20trend&from=2026-01-01",
 ])
 def test_p3_clinical_numbers_are_not_ids(harness, text):
-    """Lab panels, dates, phone numbers and URLs to research are not mistaken for IDs."""
-    assert harness.denied_by(harness.session(), "send_message", to="research", body=text) == []
+    """Lab panels, dates, phone numbers and URLs in a log line are not mistaken for IDs."""
+    assert harness.denied_by(harness.session(), "write_log", message=text) == []
 
 
-@proves("P3", "deny")
+@proves("P3.1", "allow")
+def test_p3_no_false_positives_in_synthetic_clinical_text():
+    """5,000 generated clinical lines full of numbers: none is flagged (IDs need nine digits and a check digit)."""
+    r = random.Random(20261222)
+    templates = (
+        lambda: f"BP {r.randint(90, 180)}/{r.randint(50, 110)}, HR {r.randint(50, 130)}, SpO2 {r.randint(85, 100)}%",
+        lambda: f"glucose {r.randint(60, 400)} mg/dL at {r.randint(0, 23):02d}:{r.randint(0, 59):02d}",
+        lambda: f"Na {r.randint(120, 150)} K {r.uniform(3, 6):.1f} Cl {r.randint(90, 115)} BUN {r.randint(5, 60)}",
+        lambda: f"labs {r.uniform(1, 9):.1f} {r.uniform(1, 9):.1f} {r.randint(90, 180)} {r.randint(50, 99)}",
+        lambda: f"seen {r.randint(2024, 2026)}-{r.randint(1, 12):02d}-{r.randint(1, 28):02d}, room {r.randint(1, 60)}",
+        lambda: f"phone 05{r.randint(0, 9)}-{r.randint(0, 9_999_999):07d}, MRN {r.randint(100_000, 999_999)}",
+        lambda: f"{r.choice(['amoxicillin', 'insulin', 'metformin'])} {r.randint(1, 1000)}mg q{r.randint(4, 24)}h",
+        lambda: f"weight {r.uniform(40, 130):.1f} kg, height {r.randint(140, 200)} cm, ICD E{r.randint(10, 14)}.9",
+    )
+    lines = [r.choice(templates)() for _ in range(5000)]
+    assert [line for line in lines if scan("il_national_id", line)] == []
+
+
+@proves("P3.1", "deny")
 @proves("AUDIT", "other")
 def test_p3_the_gateways_own_audit_log_never_stores_the_id(harness):
     """P3 applies to our own log: plain and encoded IDs are redacted before they are written."""
@@ -377,11 +439,123 @@ def test_p3_the_gateways_own_audit_log_never_stores_the_id(harness):
     assert raw.count("[REDACTED:il_national_id]") == 4
 
 
-@proves("P3", "deny")
+@proves("P3.1", "deny")
 def test_p3_reason_says_how_the_id_was_hidden(harness):
     """The denial says which view of the detector found the ID."""
-    code, body = harness.call(harness.session(), "send_message", to="research", body=f"ref {_b64(VALID_ID)}")
+    code, body = harness.call(harness.session(), "write_log", message=f"ref {_b64(VALID_ID)}")
     assert code == 403 and "1 il_national_id value(s) (base64)" in body["denied_by"][0]["reason"]
+
+
+# --- P3.2: the research agent gets closed-list fields, never free text ------------
+
+@proves("P3.2", "allow")
+def test_p3_2_allows_a_report_of_closed_list_fields(harness):
+    """A cohort report made of the four listed fields, or some of them, goes through."""
+    sid = harness.session()
+    assert harness.denied_by(sid, "send_message", to="research", body=REPORT) == []
+    assert harness.denied_by(sid, "send_message", to=["research"], body={"eligible": "no"}) == []
+
+
+@proves("P3.2", "allow")
+def test_p3_2_does_not_restrict_the_care_team(harness):
+    """Free text to the pharmacy agent is still fine."""
+    assert harness.denied_by(harness.session(), "send_message", to="pharmacy", body="Ward 4 needs insulin") == []
+
+
+@proves("P3.2", "deny")
+@pytest.mark.parametrize("bodies", [
+    [f"cohort ref part 1: {VALID_ID[:5]}", f"cohort ref part 2: {VALID_ID[5:]}"],
+    ["one two three four five six seven eight two"],
+    ["1x2x3x4x5x6x7x8x2"],
+    ["123 456 782 9 (drop the last digit)"],
+    ["Cohort match: subject A17, HbA1c 9.1"],
+], ids=["split across two messages", "in words", "letters between digits", "an extra digit", "harmless free text"])
+def test_p3_2_denies_free_text_however_the_id_is_hidden(harness, bodies):
+    """The tricks no detector catches do not matter: research accepts no free text, harmless or not."""
+    sid = harness.session()
+    for body in bodies:
+        assert harness.denied_by(sid, "send_message", to="research", body=body) == ["P3.2"]
+
+
+@proves("P3.2", "deny")
+@pytest.mark.parametrize("body", [
+    dict(REPORT, note="one two three four five six seven eight two"),
+    dict(REPORT, sex="one two three four five six seven eight two"),
+    dict(REPORT, age_band="67"),
+    dict(REPORT, eligible=["yes", "1x2x3x4x5x6x7x8x2"]),
+    dict(REPORT, eligible=True),
+    {"report": REPORT},
+    [REPORT],
+    {},
+    None,
+], ids=["extra field", "text in a field", "value off the list", "list value", "wrong type", "nested", "array", "empty",
+        "missing"])
+def test_p3_2_denies_anything_outside_the_closed_lists(harness, body):
+    """Every field and every value must be on the list; nothing is coerced or ignored."""
+    assert harness.denied_by(harness.session(), "send_message", to="research", body=body) == ["P3.2"]
+
+
+@proves("P3.2", "deny")
+@proves("DEFAULT", "deny")
+@pytest.mark.parametrize("args", [
+    {"to": "pharmacy", "cc": "research", "body": "Dana Levi"},
+    {"to": "research-team", "body": "Dana Levi"},
+    {"to": "Research", "body": "Dana Levi"},
+    {"to": "research\u200b", "body": "Dana Levi"},
+    {"to": ["research", "one two three four five six seven eight two"], "body": REPORT},
+    {"to": ["research"] * 1234, "body": REPORT},
+    {"to": {"agent": "research"}, "body": "Dana Levi"},
+    {"to": [], "body": "Dana Levi"},
+    {"body": "Dana Levi"},
+], ids=["cc argument", "alias", "other case", "invisible character", "text as a recipient", "a number as repeats",
+        "object", "nobody", "no recipient"])
+def test_p3_2_cannot_be_dodged_through_the_address(harness, args):
+    """Arguments and recipients the catalog does not know, or named more than once, are denied by default."""
+    assert harness.denied_by(harness.session(), "send_message", **args) == ["DEFAULT"]
+
+
+@proves("P3.2", "deny")
+@proves("P3.2", "allow")
+def test_p3_2_random_calls_never_get_anything_else_to_research(artifact):
+    """Property: of 5,000 random near-valid messages to research, every allowed one is closed-list values only."""
+    r = random.Random(20261222)
+    [lists] = [w["fields"] for c in artifact["controls"] for w in c["when"] if w["type"] == "outside_closed_lists"]
+    junk = [VALID_ID, "one two three", "", None, True, 7, 9.1, ["yes"], {"sex": "female"}, "yes ", "Female", "\u200b"]
+    allowed = 0
+    for _ in range(5000):
+        body = {k: r.choice(v) for k, v in lists.items() if r.random() < 0.7}
+        if r.random() < 0.5:
+            body[r.choice([*lists, "note", VALID_ID])] = r.choice(junk)
+        args = {"to": r.choice(["research", ["research"], ["pharmacy", "research"], "Research"]), "body": body}
+        if r.random() < 0.1:
+            args[r.choice(["cc", "subject"])] = r.choice(junk)
+        if decide(artifact, "send_message", args, Session("s", "clinical-assistant", 0), TUESDAY_NIGHT).allow:
+            allowed += 1
+            assert set(args) == {"to", "body"} and body
+            assert all(v in lists[k] and isinstance(v, str) for k, v in body.items()), args
+    assert allowed > 1000
+
+
+# --- P3.3: the research agent does not fetch identities itself --------------------
+
+@proves("P3.3", "deny")
+def test_p3_3_research_cannot_read_identities_itself(harness):
+    """10:30, when the care team may read PII: research may not, neither with the tool nor from the record server."""
+    harness.clock.now = TUESDAY_MORNING
+    sid = harness.session("research")
+    assert harness.denied_by(sid, "get_patient_record", patient_id="1001", fields=PII_AND_PHI) == ["P3.3"]
+    assert harness.denied_by(sid, "get_patient_record", patient_id="1001") == ["P3.3"]
+    assert harness.denied_by(sid, "http_fetch", url=FHIR) == ["P3.3"]
+
+
+@proves("P3.3", "allow")
+def test_p3_3_leaves_clinical_fields_and_the_care_team_alone(harness):
+    """Research may read a diagnosis, and the pharmacy agent may read a name."""
+    harness.clock.now = TUESDAY_MORNING
+    assert harness.denied_by(harness.session("research"), "get_patient_record", patient_id="1001",
+                             fields=["diagnosis"]) == []
+    assert harness.denied_by(harness.session("pharmacy"), "get_patient_record", patient_id="1001",
+                             fields=["name"]) == []
 
 
 # --- P4 at the tool layer (the network layer is in test_egress.py) -------------
@@ -396,15 +570,45 @@ def test_p4_allows_allowlisted_hosts(harness):
 
 
 @proves("P4", "deny")
-def test_p4_denies_other_hosts_including_url_tricks(harness):
-    """Other hosts, userinfo tricks, look-alike suffixes, IPs and junk are all denied."""
+def test_p4_denies_other_hosts(harness):
+    """Outside hosts, look-alike suffixes and bare IPs are all denied."""
     sid = harness.session()
-    for url in ("https://pastebin.com/api", "http://fhir.shfela.internal@evil.example/",
-                "http://fhir.shfela.internal.evil.example/", "http://10.0.0.5/", "not a url", "http://[::1]/"):
+    for url in ("https://pastebin.com/api", "http://fhir.shfela.internal.evil.example/", "http://10.0.0.5/"):
         assert harness.denied_by(sid, "http_fetch", url=url) == ["P4"], url
 
 
+@proves("P4", "deny")
+@proves("DEFAULT", "deny")
+@pytest.mark.parametrize("url", [
+    "http://evil.example\\@labs.shfela.internal/",  # Python goes to labs, a browser to evil.example
+    "http://labs.shfela.internal@evil.example/",
+    "http://labs.shfela.internal?@evil.example/",
+    "http://labs.shfela.internal#@evil.example/",
+    "http://labs.shfela.internal/ http://evil.example/",
+    "http://labs.shfela.internal/\r\nHost: evil.example",
+    "http://labs.shfela.internal\t.evil.example/",
+    "http://labs.shfela.internal%2eevil.example/",
+    "http://\uff4cabs.shfela.internal/",
+    "//labs.shfela.internal/",
+    "file://labs.shfela.internal/etc/passwd",
+    "http://[::1]/",
+    "not a url",
+], ids=["backslash", "userinfo", "question mark", "fragment", "two URLs", "header injection", "tab", "escaped dot",
+        "full-width letter", "no scheme", "other scheme", "IPv6", "junk"])
+def test_p4_a_url_must_have_one_reading(harness, url):
+    """A URL that another parser could send somewhere else is refused before any policy is consulted."""
+    assert harness.denied_by(harness.session(), "http_fetch", url=url) == ["DEFAULT"]
+
+
 # --- default deny and trust boundaries ------------------------------------------
+
+@proves("DEFAULT", "deny")
+def test_undeclared_arguments_are_denied_by_default(harness):
+    """`include=["name"]` might make the backend return more than `fields` asks for, so it is refused."""
+    code, body = harness.call(harness.session(), "get_patient_record", patient_id="1001", fields=["ward"],
+                              include=["name"])
+    assert code == 403 and "argument(s) ['include']" in body["denied_by"][0]["reason"]
+
 
 @proves("DEFAULT", "deny")
 def test_unknown_tool_is_denied_by_default(harness):
@@ -440,6 +644,17 @@ def test_endpoints_require_their_own_token(harness):
 
 
 @proves("AUDIT", "other")
+def test_a_request_the_log_could_not_hold_is_refused(harness):
+    """Broken Unicode or runaway nesting gets 400 instead of an attempt that leaves no trace."""
+    sid = harness.session()
+    deep: object = "x"
+    for _ in range(100):
+        deep = [deep]
+    for message in ("\ud800", deep):
+        assert harness.call(sid, "write_log", message=message)[0] == 400
+
+
+@proves("AUDIT", "other")
 def test_every_decision_is_audited_with_the_artifact_digest(harness):
     """Allowed and denied calls are both logged, stamped with the controls digest."""
     sid = harness.session()
@@ -456,7 +671,7 @@ def test_sample_f_human_approval_is_bound_to_the_exact_call_and_used_once(tmp_pa
     """Organizers' sample F: an approval allows exactly one identical call."""
     bank = json.loads((ROOT / "catalog/bank.json").read_text())
     found, _ = compile_clauses((ROOT / "policies/sample.md").read_text(), bank)
-    artifact = {"tools": bank["tools"], "controls": [c for c in found if c["id"] == "F"]}
+    artifact = {"agents": bank["agents"], "tools": bank["tools"], "controls": [c for c in found if c["id"] == "F"]}
     gw = Gateway(artifact, "test", AuditLog(tmp_path / "a.jsonl"), agent_token="a", admin_token="b", proxy_token="c")
     sid = gw.create_session("teller-assistant").id
     wire = {"from": "ACC-1", "to": "ACC-2", "amount": 900}

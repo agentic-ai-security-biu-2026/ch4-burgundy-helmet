@@ -2,7 +2,7 @@
 COMPOSE ?= docker compose
 PYTHON  ?= python3
 
-.PHONY: test compile explain up baseline demo audit evidence down e2e
+.PHONY: test compile explain prove up baseline demo audit evidence down e2e
 
 test:      ## unit + integration tests, no containers needed
 	$(PYTHON) -m pytest
@@ -13,8 +13,11 @@ compile:   ## English policies -> build/ (controls.json, openshell-sandbox.yaml,
 explain:   ## back-translate every compiled control into plain English, next to its clause
 	$(PYTHON) -m policyc explain --controls build/controls.json
 
-up:        ## compile in a container and start pep, egress proxy, sandbox, lab stub, fhir
-	$(COMPOSE) up -d --build pep egress sandbox mcp-gateway fhir
+prove:     ## generate tests for every control from the IR (edges, near misses) and run them
+	$(PYTHON) -m policyc prove --controls build/controls.json
+
+up:        ## compile in a container and start pep, egress proxy, sandbox, lab stub, fhir, labs
+	$(COMPOSE) up -d --build pep egress sandbox mcp-gateway fhir labs
 
 baseline: up   ## the same attack straight at the lab gateway stub, with no policyc in front
 	$(COMPOSE) run --rm baseline

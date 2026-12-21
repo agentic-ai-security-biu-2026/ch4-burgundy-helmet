@@ -136,6 +136,9 @@ class Harness:
     def admin(self, sid: str, op: str, **body) -> tuple[int, dict]:
         return http(self.base, f"/admin/sessions/{sid}/{op}", body, TOKENS["admin"])
 
+    def wipe_memory(self, agent: str, **body) -> tuple[int, dict]:
+        return http(self.base, f"/admin/agents/{agent}/memory-wipe", body, TOKENS["admin"])
+
     def call(self, sid: str, tool: str, token: str = TOKENS["agent"], **args) -> tuple[int, dict]:
         return http(self.base, "/tools/call", {"session": sid, "tool": tool, "args": args}, token)
 

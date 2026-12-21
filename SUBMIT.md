@@ -13,12 +13,12 @@ Full process: [hub submission guide](https://github.com/agentic-ai-security-biu-
 
 - [ ] Team name + member names (and GitHub usernames)  _(team name done; full roster TODO)_
 - [x] Challenge#4 — Policy Compiler
-- [ ] **Demo link** (slides **or** ≤5–7 min recording) — reachable without asking you
+- [x] **Demo link** (slides **or** ≤5–7 min recording) — reachable without asking you  _(slides: [`docs/demo-slides.pdf`](docs/demo-slides.pdf), in the repo itself)_
 - [x] How to run / pointer to `GUIDE.md`
 
 ## Challenge artifacts
 
-- [x] ≥2 NL policies → structured controls → enforced on harness  _(4 policies: `policies/hospital.md` → `build/controls.json` → PEP + egress proxy)_
+- [x] ≥2 NL policies → structured controls → enforced on harness  _(4 policies, 7 controls: `policies/hospital.md` → `build/controls.json` → PEP + egress proxy)_
 - [x] `SCENARIO.md` completed
-- [x] Tests or `TRACE.md` with allow + deny evidence  _(both: `tests/`, `TRACE.md`)_
-- [x] Demo: one blocked dangerous call + one honest residual gap  _(`make demo`: 22 beats; the last one is the residual)_
+- [x] Tests or `TRACE.md` with allow + deny evidence  _(all three: `tests/`, `TRACE.md`, and the generated matrix `EVIDENCE.md`)_
+- [x] Demo: one blocked dangerous call + one honest residual gap  _(`make demo`: 32 beats; the last two are residual gaps, shown on purpose)_

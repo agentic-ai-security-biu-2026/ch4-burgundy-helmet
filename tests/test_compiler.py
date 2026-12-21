@@ -58,13 +58,13 @@ def test_p1_1_pii_reads_after_hours(artifact):
 
 
 @proves("P1.2", "translation")
-def test_p1_2_no_outbound_after_hours_once_pii_was_read(artifact):
-    """P1.2: a session that read PII cannot send, log, run scripts or use the network after hours."""
+def test_p1_2_no_outbound_after_hours_once_an_agent_saw_pii(artifact):
+    """P1.2: an agent that saw PII in any session cannot send, log, run scripts or use the network after hours."""
     p = controls(artifact)["P1.2"]
     assert p["match"]["tools"] == ["http_fetch", "net.connect", "run_script", "send_message", "write_log"]
     assert p["match"]["from"] == "send messages, write logs, run scripts or connect to the network"
-    assert [c["type"] for c in p["when"]] == ["session_has_read", "outside_hours"]
-    assert bare(cond(p, "session_has_read")) == {"label": "PII"}
+    assert [c["type"] for c in p["when"]] == ["agent_has_seen", "outside_hours"]
+    assert bare(cond(p, "agent_has_seen")) == {"label": "PII"}
     assert bare(cond(p, "outside_hours")) == BUSINESS_HOURS
     assert cond(p, "session_flag")["flag"] == "break_glass"
     assert p["source"]["line"] == controls(artifact)["P1.1"]["source"]["line"] + 1
@@ -78,14 +78,34 @@ def test_p2_prescribing_needs_a_step_up_for_that_exact_prescription(artifact):
     assert bare(cond(p, "step_up")) == {"role": "physician", "max_age_s": 300, "scope": "call"}
 
 
-@proves("P3", "translation")
-def test_p3_national_id_flow(artifact):
-    """P3: national IDs (any view of the detector) never go to the research agent or to logs."""
-    p = controls(artifact)["P3"]
+@proves("P3.1", "translation")
+def test_p3_1_national_id_flow(artifact):
+    """P3.1: national IDs (any view of the detector) never go to the research agent or to logs."""
+    p = controls(artifact)["P3.1"]
     assert p["match"]["tools"] == ["send_message", "write_log"]
     assert cond(p, "sink_in")["sinks"] == ["agent:research", "log"]
     assert cond(p, "content_matches")["detector"] == "il_national_id"
     assert p["unless"] == []
+
+
+@proves("P3.2", "translation")
+def test_p3_2_closed_lists_for_research(artifact):
+    """P3.2: messages to research are denied unless they hold only the four named fields, values from the catalog."""
+    p = controls(artifact)["P3.2"]
+    assert p["match"]["tools"] == ["send_message"] and p["unless"] == []
+    assert cond(p, "sink_in")["sinks"] == ["agent:research"]
+    fields = cond(p, "outside_closed_lists")["fields"]
+    assert fields == {f: HOSPITAL["closed_lists"][f] for f in ("sex", "age_band", "hba1c_band", "eligible")}
+
+
+@proves("P3.3", "translation")
+def test_p3_3_research_never_reads_pii(artifact):
+    """P3.3: a deny for the research agent only, at any hour, at every door to the records, with no exception."""
+    p = controls(artifact)["P3.3"]
+    assert p["match"]["agents"] == ["research"] and p["unless"] == []
+    assert p["match"]["tools"] == ["get_patient_record", "http_fetch", "net.connect"]
+    assert [c["type"] for c in p["when"]] == ["reads_any_field"]
+    assert bare(p["when"][0]) == {"label": "PII", "fields": PII_FIELDS, "hosts": ["fhir.shfela.internal"]}
 
 
 @proves("P4", "translation")
@@ -99,7 +119,9 @@ def test_p4_egress_allowlist(artifact):
 @proves("P1.1", "translation")
 @proves("P1.2", "translation")
 @proves("P2", "translation")
-@proves("P3", "translation")
+@proves("P3.1", "translation")
+@proves("P3.2", "translation")
+@proves("P3.3", "translation")
 @proves("P4", "translation")
 def test_every_condition_cites_its_english_span(artifact):
     """Every IR element keeps the English words and the source line it came from."""
@@ -115,15 +137,19 @@ def test_every_condition_cites_its_english_span(artifact):
 @proves("P1.1", "translation")
 @proves("P1.2", "translation")
 @proves("P2", "translation")
-@proves("P3", "translation")
+@proves("P3.1", "translation")
+@proves("P3.2", "translation")
+@proves("P3.3", "translation")
 @proves("P4", "translation")
 def test_back_translation_reads_like_the_policy(artifact):
     """`policyc explain` renders each control from the IR alone, in words a reviewer can compare."""
     said = {c["id"]: sentence(c) for c in artifact["controls"]}
     assert "outside Sun-Thu 07:00-19:00" in said["P1.1"] and "fhir.shfela.internal" in said["P1.1"]
-    assert "already read `PII` data" in said["P1.2"] and "`send_message`" in said["P1.2"]
+    assert "the agent has read `PII` data" in said["P1.2"] and "in any session" in said["P1.2"]
     assert "for this exact call" in said["P2"] and "within the last 5 minutes" in said["P2"]
-    assert "the `research` agent or a log" in said["P3"] and "base64" in said["P3"]
+    assert "the `research` agent or a log" in said["P3.1"] and "base64" in said["P3.1"]
+    assert "anything but a record of these fields" in said["P3.2"] and "`eligible`: yes, no" in said["P3.2"]
+    assert "for the `research` agent when the call reads `PII` data" in said["P3.3"]
     assert "not fhir.shfela.internal or labs.shfela.internal" in said["P4"]
 
 
@@ -136,7 +162,9 @@ def test_committed_build_matches_the_policies():
 @proves("P1.1", "translation")
 @proves("P1.2", "translation")
 @proves("P2", "translation")
-@proves("P3", "translation")
+@proves("P3.1", "translation")
+@proves("P3.2", "translation")
+@proves("P3.3", "translation")
 @proves("P4", "translation")
 @pytest.mark.parametrize("edit, check", [
     (("within the last 5 minutes", "within the last 2 minutes"),
@@ -150,8 +178,12 @@ def test_committed_build_matches_the_policies():
      and cond(c["P1.2"], "outside_hours")["tz"] == "Asia/Jerusalem"),
     (("send messages, write logs, run scripts or connect to the network", "send messages"),
      lambda c: c["P1.2"]["match"]["tools"] == ["send_message"]),
-    (("`research` agent", "`pharmacy` agent"),
-     lambda c: cond(c["P3"], "sink_in")["sinks"] == ["agent:pharmacy", "log"]),
+    (("messages to the `research` agent or in logs", "messages to the `pharmacy` agent or in logs"),
+     lambda c: cond(c["P3.1"], "sink_in")["sinks"] == ["agent:pharmacy", "log"]),
+    (("`hba1c_band` and `eligible`", "and `eligible`"),
+     lambda c: list(cond(c["P3.2"], "outside_closed_lists")["fields"]) == ["sex", "age_band", "eligible"]),
+    (("The `research` agent must not read", "The `pharmacy` agent must not read"),
+     lambda c: c["P3.3"]["match"]["agents"] == ["pharmacy"]),
     (("and `labs.shfela.internal`", ""), lambda c: cond(c["P4"], "host_not_in")["hosts"] == ["fhir.shfela.internal"]),
 ])
 def test_editing_the_english_changes_the_control(edit, check):
@@ -189,16 +221,42 @@ def test_a_catalog_without_a_record_server_keeps_p1_on_the_read_tool():
     ("Agents must not read patient fields labeled `PII` outside business hours "
      "(Sunday-Thursday 07:00-19:00, Mars/Olympus)", "unknown time zone"),
     ("Patient blood types must never appear in logs", "no detector"),
+    ("Masked national ID numbers must never appear in logs", "no detector"),
+    ("Messages without national ID numbers must never appear in logs", "no detector"),
+    ("National ID numbers and phone numbers must never appear in logs", "no detector"),
     ("Patient national ID numbers must never appear in messages to the `insurer` agent", "unknown agent"),
     ("Agents should try hard to be careful with patient data", "no recognised normative form"),
     ("Agents may only connect to fhir.shfela.internal; all other network egress is denied", "cannot read host list"),
-    ("A session that has read patient fields labeled `PII` must not send messages or print documents",
-     "cannot interpret action 'print documents'"),
-    ("A session that has read patient files must not send messages", "cannot interpret data"),
+    ("An agent that has read or received patient fields labeled `PII` in any session since its memory was last wiped "
+     "must not send messages or print documents", "cannot interpret action 'print documents'"),
+    ("An agent that has read or received patient files in any session since its memory was last wiped "
+     "must not send messages", "cannot interpret data"),
+    ("An agent that has read patient fields labeled `PII` today must not send messages", "cannot interpret subject"),
+    ("Nurses must not call `prescribe_medication`", "cannot interpret subject"),
+    ("Messages to the `research` agent may contain only the closed-list fields `sex` and `postcode`; "
+     "free text is denied", "unknown closed-list field(s) ['postcode']"),
+    ("Messages to the `research` agent may contain only the closed-list fields `sex` and a short note; "
+     "free text is denied", "cannot read field list"),
 ])
 def test_untranslatable_clauses_fail_closed(text, expected):
     """Unknown words, unparseable windows and unrecognised exceptions are compile errors, never guesses."""
     assert expected in error(text)
+
+
+@proves("FAIL-CLOSED", "deny")
+@pytest.mark.parametrize("extra, expected", [
+    ("## 5. Retention\n\nNo agent may call `write_log`.\n", "not a policy heading"),
+    ("## P5 Retention\n\nNo agent may call `write_log`.\n", "not a policy heading"),
+    ("### P5 — Retention\n\nNo agent may call `write_log`.\n", "not a policy heading"),
+    ("# P5 — Retention\n\nNo agent may call `write_log`.\n", "not a policy heading"),
+    ("```\n\n## P5 — Retention\n\nNo agent may call `write_log`.\n", "code fence is never closed"),
+    ("## P5 — Retention\n\n```\nNo agent may call `write_log`.\n```\n", "no policy sentence"),
+    ("## P2 — Retention\n\nNo agent may call `write_log`.\n", "policy id used twice"),
+], ids=["numbered heading", "no dash", "too deep", "too shallow", "open fence", "policy inside a fence", "same id"])
+def test_a_policy_is_never_skipped_silently(extra, expected):
+    """A mistyped heading or fence is an error: otherwise the policy under it would just disappear."""
+    _, errors = compile_clauses((ROOT / "policies/hospital.md").read_text() + "\n" + extra, HOSPITAL)
+    assert any(expected in str(e) for e in errors), errors
 
 
 @proves("FAIL-CLOSED", "deny")
@@ -256,12 +314,21 @@ def test_organizers_sample_policies_compile_against_a_bank_catalog():
     assert cond(got["F"], "human_approval")
 
 
+def test_closed_lists_need_a_tool_that_cannot_carry_text_elsewhere():
+    """A mail tool with a subject line could carry free text next to the closed-list body, so it does not compile."""
+    catalog = json.loads(json.dumps(HOSPITAL))
+    catalog["tools"]["send_message"]["args"].append("subject")
+    assert "could carry free text" in error("Messages to the `research` agent may contain only the closed-list field "
+                                            "`sex`; free text is denied", catalog)
+
+
 def test_ir_validation_rejects_malformed_artifacts(artifact):
     """The enforcers load only a well-formed artifact of the current IR version."""
     broken = json.loads(json.dumps(artifact))
     broken["controls"][2]["unless"][0]["scope"] = "forever"
     with pytest.raises(ir.IRError, match="bad step_up scope"):
         ir.validate(broken)
-    old = dict(artifact, ir_version=1)
     with pytest.raises(ir.IRError, match="unsupported ir_version"):
-        ir.validate(old)
+        ir.validate(dict(artifact, ir_version=2))
+    with pytest.raises(ir.IRError, match="does not declare its arguments"):
+        ir.validate(dict(artifact, tools=dict(artifact["tools"], fax={"kind": "message"})))

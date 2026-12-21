@@ -1,4 +1,4 @@
-"""policyc command line: compile | explain | check | serve | egress | sandbox | audit | evidence."""
+"""policyc command line: compile | explain | prove | check | serve | egress | sandbox | audit | evidence."""
 from __future__ import annotations
 
 import argparse
@@ -9,7 +9,7 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 
-from . import audit, emit, evidence, explain, ir
+from . import audit, emit, evidence, explain, ir, prove
 from .compiler import CompileFailed, compile_files
 from .pdp import Session, args_digest, decide
 
@@ -45,6 +45,23 @@ def cmd_explain(a: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_prove(a: argparse.Namespace) -> int:
+    """Generate and run the tests of every control; exit 1 if the decision point fails any of them."""
+    artifact, _ = ir.load(a.controls)
+    results = prove.run(artifact)
+    for control in artifact["controls"]:
+        mine = [(c, ok) for c, ok in results if c.control == control["id"]]
+        denies = sum(c.deny for c, _ in mine)
+        print(f"{control['id']:<5} {denies} calls it must deny, {len(mine) - denies} it must let pass: "
+              f"{'ok' if all(ok for _, ok in mine) else 'FAILED'}")
+        for c, ok in mine:
+            if a.list or not ok:
+                print(f"      {'ok ' if ok else 'BAD'} {'deny' if c.deny else 'pass'}  {c.tool:<20} {c.what}")
+    failed = sum(not ok for _, ok in results)
+    print(f"{len(results)} generated tests, {failed} failed")
+    return 1 if failed else 0
+
+
 def cmd_check(a: argparse.Namespace) -> int:
     """Offline decision for one call: no server, no network. Prints the decision as JSON."""
     artifact, _ = ir.load(a.controls)
@@ -60,8 +77,8 @@ def cmd_check(a: argparse.Namespace) -> int:
         session.step_ups.append(up)
     for flag in a.flag:
         session.flags[flag] = {"by": "offline", "reason": "check", "at": now, "expires": None}
-    for label in a.read:
-        session.reads[label] = {"at": now, "via": "offline"}
+    for label in a.seen:
+        session.seen[label] = {"at": now, "via": "offline"}
     d = decide(artifact, a.tool, args, session, now)
     print(json.dumps({"decision": "allow" if d.allow else "deny", "denied_by": d.denials,
                       "exceptions": d.exceptions}, indent=2))
@@ -91,9 +108,9 @@ def cmd_egress(a: argparse.Namespace) -> int:
 
 
 def cmd_sandbox(a: argparse.Namespace) -> int:
-    from .sandbox import serve
+    from .sandbox import container_wipe, serve
     print(f"policyc sandbox runner on :{a.port}, egress via {a.proxy}", flush=True)
-    serve(os.environ.get("SANDBOX_TOKEN", ""), a.proxy, port=a.port).serve_forever()
+    serve(os.environ.get("SANDBOX_TOKEN", ""), a.proxy, port=a.port, wipe=container_wipe).serve_forever()
     return 0
 
 
@@ -144,6 +161,11 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--controls", default="build/controls.json")
     c.set_defaults(func=cmd_explain)
 
+    c = sub.add_parser("prove", help="generate tests for every control from the IR and run them")
+    c.add_argument("--controls", default="build/controls.json")
+    c.add_argument("--list", action="store_true", help="print every generated test")
+    c.set_defaults(func=cmd_prove)
+
     c = sub.add_parser("check", help="offline decision for one tool call (exit 0 allow, 3 deny)")
     c.add_argument("--controls", default="build/controls.json")
     c.add_argument("--tool", required=True)
@@ -153,8 +175,8 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--step-up", action="append", default=[], metavar="ROLE@AGE_S[:call]",
                    help="a step-up AGE_S seconds ago; ':call' binds it to the call being checked")
     c.add_argument("--flag", action="append", default=[], help="an active session flag, e.g. break_glass")
-    c.add_argument("--read", action="append", default=[], metavar="LABEL",
-                   help="the session has already read data with this label, e.g. PII")
+    c.add_argument("--seen", action="append", default=[], metavar="LABEL",
+                   help="the agent has already read or received data with this label, e.g. PII")
     c.set_defaults(func=cmd_check)
 
     c = sub.add_parser("serve", help="run the policy enforcement point (PEP)")

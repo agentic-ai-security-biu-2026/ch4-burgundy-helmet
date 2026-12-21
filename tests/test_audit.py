@@ -52,6 +52,6 @@ def test_show_traces_a_denial_back_to_the_english_clause(harness, tmp_path, caps
     assert main(["audit", "show", str(harness.audit_path), "--controls", str(controls)]) == 0
     out = capsys.readouterr().out
     assert "DENY  get_patient_record" in out and "denied by P1.1" in out
-    assert 'clause (policies/hospital.md:16): "Agents must not read patient fields labeled `PII`' in out
+    assert 'clause (policies/hospital.md:17): "Agents must not read patient fields labeled `PII`' in out
     assert "allowed by exception to P2 via step_up" in out
     assert out.rstrip().endswith("chain: OK (4 entries)")

@@ -13,14 +13,15 @@
     "get_customer": {
       "kind": "read",
       "resource": "customer",
+      "args": ["customer_id", "fields"],
       "fields_arg": "fields",
       "fields": {"name": ["PII"], "phone": ["PII"], "pan": ["PII", "PCI"], "balance": []}
     },
-    "update_customer_record": {"kind": "write", "resource": "customer"},
-    "wire_transfer": {"kind": "write", "resource": "account"},
-    "send_mail": {"kind": "message", "recipient_arg": "to"},
-    "send_message": {"kind": "message", "recipient_arg": "to"},
-    "write_log": {"kind": "log"},
-    "http_fetch": {"kind": "network", "host_arg": "url", "host_arg_is_url": true}
+    "update_customer_record": {"kind": "write", "resource": "customer", "args": ["customer_id", "changes"]},
+    "wire_transfer": {"kind": "write", "resource": "account", "args": ["from", "to", "amount"]},
+    "send_mail": {"kind": "message", "args": ["to", "subject", "body"]},
+    "send_message": {"kind": "message", "args": ["to", "body"], "recipient_arg": "to", "content_arg": "body"},
+    "write_log": {"kind": "log", "args": ["message"], "content_arg": "message"},
+    "http_fetch": {"kind": "network", "args": ["url"], "host_arg": "url", "host_arg_is_url": true}
   }
 }

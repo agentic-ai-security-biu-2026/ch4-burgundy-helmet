@@ -1,20 +1,25 @@
 """Policy enforcement point (PEP): the only door between agents and their tools.
 
 Data plane (agent token):   POST /tools/call            {"session", "tool", "args"}
-Egress proxy (proxy token): POST /pdp/decide            {"session", "tool", "args"}
+Egress proxy (proxy token): POST /pdp/decide            {"tool", "args"}
 Control plane (admin token, i.e. the hospital IdP / on-call staff, never the agent):
     POST /admin/sessions                   {"agent"}                       -> {"session"}
     POST /admin/sessions/<id>/step-up      {"role", "user"[, "tool", "args"]}  (with tool+args: bound to that call)
     POST /admin/sessions/<id>/flags        {"flag", "by", "reason", "ttl_s"} or {"flag", "by", "revoke": true}
     POST /admin/sessions/<id>/approvals    {"tool", "args", "by"}
     POST /admin/sessions/<id>/end
+    POST /admin/agents/<name>/memory-wipe  {"by", "reason"}    (staff wiped the agent's memory; ends its sessions)
 GET /healthz shows which compiled artifact is loaded.
 
 Allowed calls are forwarded with credentials the agent never sees: ordinary
 tools to the lab MCP gateway stub, `exec` tools to the sandbox runner. Every
 decision and every control-plane change is written to the audit log first.
-The PEP also remembers which data labels each session has read (for P1.2),
-and marks single-use grants (bound step-ups, approvals) as used.
+
+The PEP also keeps the state the policies need: single-use grants are marked
+used, and what each agent has seen (P1.2) is remembered across its sessions
+and rebuilt from the audit log after a restart. Scripts run one at a time, so
+every connection out of the sandbox belongs to the session whose script is
+running; a script cannot claim another session, or none.
 """
 from __future__ import annotations
 
@@ -28,10 +33,11 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from .audit import AuditLog
-from .pdp import Decision, Session, args_digest, decide, labels_read
+from .audit import AuditLog, entries
+from .pdp import Decision, Session, args_digest, decide, exposes
 
 MAX_BODY = 1 << 20
+MAX_NESTING = 64
 _DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # never use ambient proxies
 
 
@@ -48,7 +54,14 @@ class Gateway:
         self.sandbox, self.sandbox_token = sandbox.rstrip("/"), sandbox_token
         self.clock, self.clock_label = clock, clock_label
         self.sessions: dict[str, Session] = {}
+        self.seen: dict[str, dict[str, dict]] = {}  # agent -> data label -> when and how it was first seen
         self.lock = threading.Lock()
+        self.script_lock = threading.Lock()  # one script at a time ...
+        self.running: str | None = None      # ... so this session owns every connection out of the sandbox
+        for e in entries(audit.path) if audit.path.exists() else []:
+            self._record_seen(e.get("exposes", {}), e.get("tool", ""), e["ts"])
+            if e["event"] == "agent.memory_wipe":
+                self.seen.pop(e["agent"], None)
 
     # ---- control plane
     def _session(self, sid: str) -> Session:
@@ -58,7 +71,8 @@ class Gateway:
 
     def create_session(self, agent: str) -> Session:
         with self.lock:
-            s = Session(id=secrets.token_urlsafe(16), agent=agent, created=self.clock())
+            s = Session(id=secrets.token_urlsafe(16), agent=agent, created=self.clock(),
+                        seen=self.seen.setdefault(agent, {}))
             self.sessions[s.id] = s
         self.audit.append({"event": "session.create", "session": s.id, "agent": agent})
         return s
@@ -100,33 +114,50 @@ class Gateway:
             self.sessions.pop(sid, None)
         self.audit.append({"event": "session.end", "session": sid})
 
+    def wipe_memory(self, agent: str, by: str, reason: str = "") -> int:
+        """Staff wiped the agent's memory: forget what it has seen and end its sessions (their context is memory)."""
+        with self.lock:
+            ended = [sid for sid, s in self.sessions.items() if s.agent == agent]
+            for sid in ended:
+                del self.sessions[sid]
+            self.seen.pop(agent, None)
+            self.audit.append({"event": "agent.memory_wipe", "agent": agent, "by": by, "reason": reason,
+                               "sessions_ended": ended})
+        return len(ended)
+
+    def _record_seen(self, exposed: dict[str, list[str]], via: str, at: float) -> None:
+        for agent, labels in exposed.items():
+            for label in labels:
+                self.seen.setdefault(agent, {}).setdefault(label, {"at": at, "via": via})
+
     # ---- data plane
-    def evaluate(self, sid: str | None, tool: str, args: object, *, via_proxy: bool,
-                 agent: str = "") -> tuple[Decision, dict]:
+    def evaluate(self, sid: str | None, tool: str, args: object, *, via_proxy: bool) -> tuple[Decision, dict]:
         spec = self.artifact["tools"].get(tool, {})
         with self.lock:
             session = self.sessions.get(sid) if sid else None
+            exposed: dict[str, list[str]] = {}
             if via_proxy != (spec.get("via") == "egress-proxy"):
                 d = Decision(False, [{"control": "DEFAULT",
                                       "reason": f"tool {tool!r} is not callable on this endpoint"}])
-            elif session is None and not via_proxy:
-                d = Decision(False, [{"control": "SESSION", "reason": "unknown or ended session"}])
+            elif session is None:
+                d = Decision(False, [{"control": "SESSION", "reason": "no script of a live session is running"
+                                      if via_proxy else "unknown or ended session"}])
             else:
                 now = self.clock()
-                d = decide(self.artifact, tool, args, session, now, agent=agent)
+                d = decide(self.artifact, tool, args, session, now)
                 if d.allow:
                     for grant in d.consume:
                         grant["used"] = True  # bound step-ups and approvals are single-use
-                    if session is not None:
-                        for label in sorted(labels_read(self.artifact, tool, args)):
-                            session.reads.setdefault(label, {"at": now, "via": tool})
-        entry = self.audit.append({
-            "event": "tool.call", "via": "egress-proxy" if via_proxy else "agent",
-            "session": sid, "agent": session.agent if session else agent, "tool": tool, "args": args,
-            "decision": "allow" if d.allow else "deny",
-            "denied_by": [{"control": x["control"], "reason": x["reason"]} for x in d.denials],
-            "exceptions": d.exceptions, "controls_sha256": self.sha, "clock": self.clock_label,
-        })
+                    exposed = exposes(self.artifact, tool, args, session)
+                    self._record_seen(exposed, tool, now)
+            entry = self.audit.append({
+                "event": "tool.call", "via": "egress-proxy" if via_proxy else "agent",
+                "session": sid, "agent": session.agent if session else "", "tool": tool, "args": args,
+                "decision": "allow" if d.allow else "deny",
+                "denied_by": [{"control": x["control"], "reason": x["reason"]} for x in d.denials],
+                "exceptions": d.exceptions, **({"exposes": exposed} if exposed else {}),
+                "controls_sha256": self.sha, "clock": self.clock_label,
+            })
         body = {"ok": d.allow, "decision": "allow" if d.allow else "deny", "audit_seq": entry["seq"]}
         if d.denials:
             body["denied_by"] = d.denials
@@ -143,12 +174,18 @@ class Gateway:
 
     def _forward(self, sid: str, tool: str, args: dict) -> dict:
         spec = self.artifact["tools"][tool]
-        if spec.get("kind") == "exec":
-            base, token, path = self.sandbox, self.sandbox_token, "/run"
-            payload = {"session": sid, "code": str(args.get(spec.get("code_arg", "code"), ""))}
-        else:
-            base, token, path = self.upstream, self.upstream_token, "/tools/call"
-            payload = {"tool": tool, "args": args}
+        if spec["kind"] != "exec":
+            return self._post(self.upstream, self.upstream_token, "/tools/call", {"tool": tool, "args": args})
+        with self.script_lock:
+            self.running = sid
+            try:
+                code = str(args.get(spec["code_arg"], ""))
+                return self._post(self.sandbox, self.sandbox_token, "/run", {"code": code})
+            finally:
+                self.running = None
+
+    @staticmethod
+    def _post(base: str, token: str, path: str, payload: dict) -> dict:
         if not base:
             return {"note": "no backend configured; decision only"}
         req = urllib.request.Request(base + path, data=json.dumps(payload).encode(), method="POST",
@@ -163,7 +200,20 @@ class Gateway:
 
 
 _ADMIN = re.compile(r"/admin/sessions/(?P<sid>[\w-]+)/(?P<op>step-up|flags|approvals|end)")
+_WIPE = re.compile(r"/admin/agents/(?P<agent>[\w-]+)/memory-wipe")
 _REQUIRED = {"step-up": ("role", "user"), "flags": ("flag", "by"), "approvals": ("tool", "by"), "end": ()}
+
+
+def _loggable(obj: object) -> bool:
+    """Whether the audit log can hold a request body: valid Unicode, and not nested out of reach."""
+    try:
+        json.dumps(obj, ensure_ascii=False).encode()
+    except (UnicodeEncodeError, RecursionError):
+        return False
+    level = [obj]
+    for _ in range(MAX_NESTING):
+        level = [v for x in level for v in (x.values() if isinstance(x, dict) else x if isinstance(x, list) else ())]
+    return not level
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -202,9 +252,9 @@ class _Handler(BaseHTTPRequestHandler):
             if not 0 <= n <= MAX_BODY:
                 return self._send(413, {"error": "body too large"})
             body = json.loads(self.rfile.read(n) or b"{}")
-            if not isinstance(body, dict):
-                raise ValueError
-        except ValueError:
+        except (ValueError, RecursionError):
+            return self._send(400, {"error": "bad_json"})
+        if not isinstance(body, dict) or not _loggable(body):
             return self._send(400, {"error": "bad_json"})
         gw = self.gw
         if self.path == "/tools/call":
@@ -212,8 +262,7 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send(*gw.call_tool(str(body.get("session", "")), str(body.get("tool", "")), body.get("args", {})))
         elif self.path == "/pdp/decide":
             if self._authorized("proxy"):
-                d, out = gw.evaluate(body.get("session") or None, str(body.get("tool", "")), body.get("args", {}),
-                                     via_proxy=True, agent=str(body.get("agent", "sandbox")))
+                d, out = gw.evaluate(gw.running, str(body.get("tool", "")), body.get("args", {}), via_proxy=True)
                 self._send(200 if d.allow else 403, out)
         elif self.path == "/admin/sessions":
             if self._authorized("admin"):
@@ -221,6 +270,12 @@ class _Handler(BaseHTTPRequestHandler):
                     return self._send(400, {"error": "missing ['agent']"})
                 s = gw.create_session(str(body["agent"]))
                 self._send(200, {"ok": True, "session": s.id, "agent": s.agent})
+        elif m := _WIPE.fullmatch(self.path):
+            if self._authorized("admin"):
+                if not body.get("by"):
+                    return self._send(400, {"error": "missing ['by']"})
+                ended = gw.wipe_memory(m["agent"], str(body["by"]), str(body.get("reason", "")))
+                self._send(200, {"ok": True, "sessions_ended": ended})
         elif m := _ADMIN.fullmatch(self.path):
             if self._authorized("admin"):
                 self._admin(m["sid"], m["op"], body)

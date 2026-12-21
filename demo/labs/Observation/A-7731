@@ -1,0 +1,1 @@
+{"resourceType": "Observation", "id": "A-7731", "synthetic": true, "status": "final", "code": {"text": "HbA1c"}, "valueQuantity": {"value": 9.1, "unit": "%"}}

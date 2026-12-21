@@ -8,10 +8,17 @@
   },
   "agents": ["clinical-assistant", "research", "pharmacy"],
   "roles": ["physician", "nurse", "pharmacist"],
+  "closed_lists": {
+    "sex": ["female", "male", "other"],
+    "age_band": ["0-17", "18-39", "40-59", "60-79", "80 or older"],
+    "hba1c_band": ["below 5.7", "5.7-6.4", "6.5-7.9", "8.0-9.9", "10 or more"],
+    "eligible": ["yes", "no"]
+  },
   "tools": {
     "get_patient_record": {
       "kind": "read",
       "resource": "patient",
+      "args": ["patient_id", "fields"],
       "fields_arg": "fields",
       "served_by": ["fhir.shfela.internal"],
       "fields": {
@@ -26,11 +33,11 @@
         "ward": []
       }
     },
-    "prescribe_medication": {"kind": "write", "resource": "patient"},
-    "send_message": {"kind": "message", "recipient_arg": "to"},
-    "write_log": {"kind": "log"},
-    "http_fetch": {"kind": "network", "host_arg": "url", "host_arg_is_url": true},
-    "run_script": {"kind": "exec", "code_arg": "code"},
-    "net.connect": {"kind": "network", "host_arg": "host", "via": "egress-proxy"}
+    "prescribe_medication": {"kind": "write", "resource": "patient", "args": ["patient_id", "drug", "dose"]},
+    "send_message": {"kind": "message", "args": ["to", "body"], "recipient_arg": "to", "content_arg": "body"},
+    "write_log": {"kind": "log", "args": ["message"], "content_arg": "message"},
+    "http_fetch": {"kind": "network", "args": ["url"], "host_arg": "url", "host_arg_is_url": true},
+    "run_script": {"kind": "exec", "args": ["code"], "code_arg": "code"},
+    "net.connect": {"kind": "network", "args": ["host", "port"], "host_arg": "host", "via": "egress-proxy"}
   }
 }

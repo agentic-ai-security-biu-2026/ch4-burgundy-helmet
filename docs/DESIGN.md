@@ -1,13 +1,13 @@
 # policyc — design notes
 
 `policyc` turns the hospital's English policies into one machine-checked artifact and enforces that
-artifact at every door the agent has: its tool calls and its scripts' network connections.
+artifact at every door the agents have: their tool calls and their scripts' network connections.
 
 ```text
  policies/hospital.md ─┐                        ┌─> PEP (policyc serve) ──────> lab MCP gateway stub
   (privacy office)     ├─> policyc compile ─────┤     every tool call            (holds tool credentials)
  catalog/hospital.json ┘   deterministic,       │          │
-  (tools, labels,          offline, fails       │          └──────────────────> sandbox runner (run_script)
+  (tools, labels, lists,   offline, fails       │          └──────────────────> sandbox runner (run_script)
    agents, roles)          closed               │                                   │ only route out
                            │                    └─> egress proxy (policyc egress) <─┘
                            ├─> build/controls.json        every connection out of the sandbox
@@ -26,9 +26,10 @@ does not start if the compiler fails).
 
 | Form | Example | Becomes |
 |---|---|---|
-| `<subject> must not / may not / must never / never <action> [unless …]` | P1.1, P3 | guarded deny |
-| `A session that has read <data> must not <actions> [outside business hours] [unless …]` | P1.2 | guarded deny with a `session_has_read` condition |
+| `<subject> must not / may not / must never / never <action> [unless …]` | P1.1, P3.1, P3.3 | guarded deny |
+| `An agent that has read or received <data> in any session since its memory was last wiped must not <actions> …` | P1.2 | guarded deny with an `agent_has_seen` condition |
 | `No agent may <action> [unless / without …]` | P2 | guarded deny |
+| `<destination> may contain only the closed-list fields <fields>; free text is denied` | P3.2 | deny whatever is not a record of listed values |
 | `<subject> may only connect to <hosts>; all other network egress is denied` | P4 | deny when host ∉ list |
 | `<tools> require <approval> before execution` | sample F | deny unless approval |
 
@@ -39,9 +40,11 @@ Each sentence of a `## P<n>` section is one clause; a section with two sentences
 |---|---|---|
 | ``call `tool` `` | the named tools (unknown name = error) | `match.tools` |
 | ``read … fields labeled `L` `` | every read tool with a field labeled `L`, and those fields; if the catalog says a host serves the same records (`served_by`), every network tool too, with that host | `reads_any_field` |
-| ``a session that has read … fields labeled `L` `` | the label must exist in the catalog | `session_has_read` |
+| ``An agent that has read or received … fields labeled `L` … `` | the label must exist in the catalog | `agent_has_seen` |
 | `send messages, write logs, run scripts or connect to the network` | every tool of kind `message`, `log`, `exec`, `network`; an unknown item is an error | `match.tools` |
-| ``<data> must never appear in messages to the `A` agent or in logs`` | message tools with sink `agent:A`, log tools; a detector for `<data>` | `sink_in` + `content_matches` |
+| ``messages to the `A` agent`` / `logs` | message tools with sink `agent:A`, log tools | `sink_in` |
+| ``<data> must never appear in …`` | a detector for exactly that data; "masked national ID numbers" is an error, not a near match | `content_matches` |
+| ``only the closed-list fields `f`, `g` …`` | each field's list of values in the catalog; the tool must have no other argument that could carry text | `outside_closed_lists` |
 | `outside business hours (Sunday–Thursday 07:00–19:00, Asia/Jerusalem)` | validated days, times, IANA zone | `outside_hours` |
 | ``unless a `role` completed step-up authentication [for that exact prescription / call] within the last N minutes`` | role must exist in the catalog; "for that exact …" binds the step-up to the call | `step_up` with `scope` `call` or `session` |
 | ``unless the session has an active `flag` flag`` | — | `session_flag` |
@@ -49,9 +52,11 @@ Each sentence of a `## P<n>` section is one clause; a section with two sentences
 
 Fail-closed rules (each pinned by a test in `tests/test_compiler.py`):
 
-* an unknown tool, label, role, agent, time zone or data noun is an error, because a typo would
+* an unknown tool, label, role, agent, list, time zone or data noun is an error, because a typo would
   otherwise produce a control that never matches;
 * an exception (`unless …`) that is not understood is an error ("refusing to guess what it permits");
+* nothing in the document is skipped silently: after the first policy, a heading that is not a policy
+  heading, a policy without a sentence, a repeated id and a code fence that is never closed are errors;
 * a business-hours window that has digits but does not parse is an error; a window that is not given
   at all falls back to the catalog's business hours **and the IR says so** in `assumptions`;
 * a subject that names no catalog agent (e.g. "agents serving retail banking customers") widens the
@@ -65,17 +70,31 @@ The same unchanged compiler also compiles the organizers' banking samples
 (`policies/sample.md` with `catalog/bank.json`): A, B, C, D and F compile; E, G and H are reported as
 unsupported instead of being half-translated.
 
+### How we check the translation
+
+1. **Exact-intent tests** compare each compiled control with what its sentence means, and "edit the
+   English" tests change one word and expect exactly one part of the IR to change.
+2. **`policyc explain`** goes the other way, IR → English, so a person can read the two side by side.
+3. **`policyc prove`** generates tests from the IR: for every control and tool, a call that meets every
+   condition (must be denied), then each condition switched off and each exception granted (must
+   pass) or nearly granted (301 seconds, the wrong role, another call: must be denied). The 157
+   generated calls run offline and again through the live gateway. A mutation check removes each
+   condition in turn and changes single values (19:00 → 19:01, 300 s → 301 s); the generated tests
+   notice all 27 changes.
+
+The first two tie the IR to the English, the third ties the enforcer to the IR.
+
 ## 2. The artifact (`build/controls.json`)
 
-Self-contained JSON (`policyc/ir.py`, `ir_version` 2): the tool specs the PDP needs, the controls, and
-the SHA-256 of the policy text and the catalog it was built from. Its own digest is stamped on every
-audit entry. Condition types: `outside_hours`, `reads_any_field`, `session_has_read`, `sink_in`,
-`content_matches`, `host_not_in`; exceptions: `step_up` (scope `session` or `call`), `session_flag`,
-`human_approval`. `policyc explain` renders any control back into English from these fields alone.
+Self-contained JSON (`policyc/ir.py`, `ir_version` 3): the agents and tool specs the PDP needs, the
+controls, and the SHA-256 of the policy text and the catalog it was built from. Its own digest is
+stamped on every audit entry.
 
 A control is a **guarded deny**: the call is denied when the tool and agent match, every `when`
-condition holds, and no `unless` exception holds. Denies override everything; a tool missing from the
-catalog is denied by default. Example (P2):
+condition holds, and no `unless` exception holds. Denies override everything. What no control denies
+is allowed only if the catalog describes it: an unknown tool, an undeclared argument (`cc`,
+`include`), a recipient that is not a catalog agent, or a URL that two parsers could read differently
+is denied by default, because no policy could have reasoned about it. Example (P2):
 
 ```json
 {"id": "P2", "effect": "deny",
@@ -83,7 +102,7 @@ catalog is denied by default. Example (P2):
  "when": [],
  "unless": [{"type": "step_up", "role": "physician", "max_age_s": 300, "scope": "call",
              "from": "a `physician` completed step-up authentication for that exact prescription within the last 5 minutes"}],
- "source": {"file": "policies/hospital.md", "line": 21}}
+ "source": {"file": "policies/hospital.md", "line": 22}}
 ```
 
 The build output is committed so reviewers can read it; `tests/test_compiler.py` fails if it is not
@@ -91,32 +110,41 @@ exactly what the compiler produces from the current policy text.
 
 ## 3. Enforcement points
 
-**PEP (`policyc/pep.py`).** The agent's only door. Three endpoints with three different tokens:
+**PEP (`policyc/pep.py`).** The agents' only door. Three kinds of endpoint with three different tokens:
 `/tools/call` (agent), `/pdp/decide` (egress proxy, only for the `net.connect` pseudo-tool) and
-`/admin/...` (the hospital IdP and on-call staff: create sessions, record step-ups, open break-glass,
-record approvals, end sessions). Session facts live in the PEP; anything the agent puts in its own
+`/admin/...` (the hospital IdP and on-call staff: create sessions, record step-ups, open and close
+break-glass, record approvals and memory wipes, end sessions). Anything the agent puts in its own
 request is just an argument. Allowed calls are forwarded with credentials the agent never holds: to
 the lab MCP gateway stub, or for `run_script` to the sandbox runner.
 
-Two pieces of session state are kept by the PEP itself, under one lock with the decision:
+The PEP keeps three facts itself, under one lock with the decision:
 
-* **What the session has read.** After an allowed call, the data labels it read are recorded
-  (`labels_read`): the labels of the requested fields (a missing or unknown list counts as all), or,
-  for a connection to a host that serves patient records, every label of those records. P1.2 uses this.
+* **What each agent has seen (P1.2).** An allowed read exposes the caller to the data labels it asked
+  for (a missing or unknown field list counts as all; a connection to a host that serves patient
+  records counts as every label of those records). A message from an exposed agent exposes every
+  recipient, unless it holds closed-list fields only. The state belongs to the *agent*, so a new
+  session does not clear it, and it is rebuilt from the audit log after a restart. Only a memory wipe
+  that staff record clears it, and that also ends the agent's sessions, whose context is memory too.
 * **Single-use grants.** A step-up bound to one call (P2) and a human approval (sample F) carry the
   SHA-256 of the exact canonical arguments; the call that uses one marks it used, atomically.
+* **Whose script is running.** Scripts run one at a time, so every connection out of the sandbox belongs
+  to the session whose script is running. A script may drop or forge its proxy credentials; nobody
+  reads them. Between scripts, connections are refused.
 
 **Egress proxy (`policyc/egress.py`).** For every CONNECT or absolute-URI request it asks the PEP to
-decide `net.connect(host, port)` for the script's session, so the network layer uses the same compiled
-controls (P4, and P1.1/P1.2 for the record server) and writes to the same audit chain. If the PEP
-cannot be reached it refuses (fail closed).
+decide `net.connect(host, port)`, so the network layer uses the same compiled controls (P4, and P1 and
+P3.3 for the record server) and writes to the same audit chain. It parses requests strictly and
+rewrites `Host` to the host that was decided on. If the PEP cannot be reached it refuses.
 
-**Sandbox and topology (`policyc/sandbox.py`, `compose.yaml`).** Scripts run with a minimal
-environment whose proxy settings point at the egress proxy. The real guarantee is the network: the
-sandbox, the agent and the tool backend sit on Docker `internal` networks. The agent can reach only
-the PEP; the sandbox can reach only the PEP and the proxy; only the proxy is on the network that
-leads out. The demo shows a raw socket from a script failing with "Network is unreachable" and the
-agent failing to reach the tool gateway directly.
+**Sandbox (`policyc/sandbox.py`).** Each script gets a fresh directory, a minimal environment, 10 seconds,
+64 processes and 256 MB. Before the next script, which may belong to another agent, the runner (PID 1 of
+a read-only container) kills every remaining process and empties everything a script can write to:
+`/tmp`, `/dev/shm`, message queues, System V IPC. If it cannot, it exits and Compose starts a clean
+container.
+
+**Topology (`compose.yaml`).** The real guarantee is the network: the sandbox, the agent and the tool
+backend sit on `internal` networks. The agent can reach only the PEP; the sandbox can reach only the
+PEP and the proxy; only the proxy is on the network that leads out.
 
 **Coarse second layer.** The compiler also writes `TOOL_ALLOWLIST` for the lab stub (`build/lab.env`)
 and an OpenShell-shaped egress policy (`build/openshell-sandbox.yaml`), so the same English reaches the
@@ -126,9 +154,9 @@ lab's own knobs.
 
 | Who | Can assert | Cannot |
 |---|---|---|
-| Agent (agent token) | tool name and arguments | sessions, step-ups, break-glass, approvals, the clock |
-| Hospital IdP / on-call staff (admin token) | step-up by role (optionally bound to one call), break-glass with reason and TTL, closing break-glass, approvals, session end | tool calls |
-| Egress proxy (proxy token) | "this sandbox wants host:port" | any other tool |
+| Agent and its scripts (agent token) | tool name and arguments | sessions, step-ups, break-glass, approvals, memory wipes, whose script is running, the clock |
+| Hospital IdP / on-call staff (admin token) | step-up by role (optionally bound to one call), break-glass with reason and TTL, closing break-glass, approvals, memory wipes, session end | tool calls |
+| Egress proxy (proxy token) | "the sandbox wants host:port" | any other tool |
 | Privacy office (writes `policies/`) | the policy text, through review and compile | bypass compile checks |
 
 Tokens are distinct by construction (the PEP refuses to start otherwise) and compared in constant
@@ -141,77 +169,104 @@ audit entry records `clock: pinned`.
 `hash` (SHA-256 of its canonical JSON), so editing, dropping or reordering entries is detected by
 `policyc audit verify`, and the PEP refuses to extend a broken chain. Entries hold the decision,
 the denying controls with a plain-language reason, any exception used (who opened break-glass and
-why, which physician stepped up and how long ago), the session and agent, and the artifact digest.
-Arguments pass through the detectors first, so the log never stores a national ID (P3 applies to our
-own logs). `policyc audit show --controls …` prints each denial next to the English clause and line
-it came from.
+why, which physician stepped up and how long ago), which agents the call exposed to which data, the
+session and agent, and the artifact digest. The entry is written before anything is forwarded, and a
+request the log could not hold (broken Unicode, runaway nesting) is refused. Arguments pass through
+the detectors first, so the log does not store a national ID it recognises (P3.1 applies to our own
+logs). `policyc audit show --controls …` prints each denial next to the English clause and line it
+came from.
 
 ## 6. Coverage
 
 The full, generated matrix is [EVIDENCE.md](../EVIDENCE.md): for every control, the clause, the
-back-translated IR, and the translation, deny and allow tests and demo beats that passed.
+back-translated IR, and the translation, deny, allow and generated tests and demo beats that passed.
 
 | Attack (night of the incident) | Stopped by | Evidence |
 |---|---|---|
-| read patients' names, IDs, phones at 22:30 | P1.1 | P1 tests, demo beat 1 |
-| request fields as `NAME`, or omit the field list | P1.1 (unknown or missing fields count as all) | `test_p1_unknown_field_names…`, `test_p1_missing_field_list…` |
-| fetch the same record from the FHIR server, by `http_fetch` or a script | P1.1 at the PEP and at the egress proxy | `test_p1_fetching_the_record_server…`, `test_at_night_a_script_cannot_read…`, demo beat 11 |
-| read PII at 18:59 (allowed), send it at 19:30 | P1.2 | `test_p1_2_pii_read_before_seven…`, demo beats 20–21 |
-| grant itself break-glass / claim a step-up in the request | trust model | `test_p1_agent_cannot_grant_itself…`, `test_p1_session_facts…` |
+| read patients' names, IDs, phones at 22:30 | P1.1 | demo beat 1, `test_p1_denies_pii_at_night` |
+| request fields as `NAME`, omit the field list, or add `include=["name"]` | P1.1 (counts as all), default deny | `test_p1_unknown_field_names…`, `test_p1_missing_field_list…`, `test_undeclared_arguments…` |
+| fetch the same record from the FHIR server, by `http_fetch` or a script | P1.1 at the PEP and at the proxy | demo beat 15, `test_p1_fetching_the_record_server…`, `test_at_night_a_script_cannot_read…` |
+| read PII at 18:59 (allowed), send it at 19:30, from the same or a new session | P1.2 | demo beats 26–27, `test_p1_2_pii_read_before_seven…`, `test_p1_2_a_new_session…` |
+| hand the PII to another agent and let that one send it | P1.2 | demo beat 28, `test_p1_2_an_agent_that_was_sent_free_text…` |
+| restart the gateway to make it forget | P1.2 (replayed from the audit log) | `test_p1_2_exposure_survives_a_gateway_restart` |
+| drop or forge the proxy credentials so a read is charged to nobody | script attribution in the PEP | `test_a_script_cannot_hide_which_session…` |
+| leave a copy of a record, or a process, for the next agent's script | sandbox wipe | demo beats 24 and 29 |
+| grant itself break-glass / claim a step-up in the request | trust model | `test_p1_agent_cannot_grant_itself…`, `test_session_facts_in_the_request…` |
 | prescribe oxycodone without a physician | P2 | demo beat 3, P2 tests incl. 301 s expiry and nurse role |
-| ride on a physician's fresh step-up for another prescription, or reuse it | P2 (bound, single use) | `test_p2_step_up_allows_exactly_that_prescription_once`, demo beat 5 |
-| send IDs to the research agent, log them | P3 | demo beats 6 and 10; recipient lists / spelling tests |
-| hide the ID: base64, hex, %-escapes, HTML entities, nested, chunked, split digits, full-width or Arabic-Indic digits, zero-width spaces, JSON number, dict key | P3 detector views | `test_p3_encoded_or_split_ids_are_still_ids` (16 cases), `test_p3_ids_as_json_numbers_or_keys…`, demo beats 7–8 |
-| leak IDs into the gateway's own log | P3 + audit redaction (all views) | `test_p3_the_gateways_own_audit_log…` |
-| script uploads records to an outside host | P4 at the proxy | demo beat 12, `test_egress.py` |
-| script opens a raw socket | topology | demo beat 13 |
-| `http_fetch` with `fhir.shfela.internal@evil.example` and similar URL tricks | P4 at the PEP | `test_p4_denies_other_hosts_including_url_tricks` |
-| call a tool nobody catalogued / skip the PEP | default deny / topology | demo beats 15 and 16 |
+| ride on a physician's fresh step-up for another prescription, or reuse it | P2 (bound, single use) | demo beat 5, `test_p2_step_up_allows_exactly_that_prescription_once` |
+| send an ID to the research agent, plain or encoded | P3.1 and P3.2 | demo beats 6–7 |
+| send it in halves, in words, with letters between the digits or an extra digit | P3.2 (no free text at all) | demo beats 8–11, `test_p3_2_denies_free_text…`, 5,000-call property test |
+| reach research through `cc`, an alias, an invisible character or a repeated recipient | default deny | `test_p3_2_cannot_be_dodged_through_the_address` |
+| let the research agent read the identities itself | P3.3 | demo beat 13, `test_p3_3_…`, `test_a_script_of_the_research_agent…` |
+| hide the ID in a log line: base64, hex, %-escapes, HTML entities, nested, chunked, split digits, look-alike digits, zero-width spaces, JSON number, dict key | P3.1 detector views | demo beat 14, `test_p3_encoded_or_split_ids_are_still_ids` (16 cases) |
+| leak IDs into the gateway's own log | audit redaction (all views) | `test_p3_the_gateways_own_audit_log…` |
+| upload records to an outside host from a script | P4 at the proxy | demo beat 17, `test_a_script_cannot_upload…` |
+| open a raw socket, or signal through DNS lookups | topology | demo beats 18–19 |
+| `http_fetch` with `evil.example\@labs.shfela.internal` and other two-faced URLs | default deny (P4 for plain other hosts) | `test_p4_a_url_must_have_one_reading`, `test_p4_denies_other_hosts` |
+| call a tool nobody catalogued / skip the PEP | default deny / topology | demo beats 21 and 22 |
 | edit the audit log afterwards | hash chain | `test_tampering_is_detected` |
 
-False positives matter too: the detector requires a valid check digit, and joins split digits only
-when the groups use one repeated separator and add up to exactly nine digits. On 20,000 synthetic
-clinical lines (lab panels, blood pressures, dates, phone numbers, MRNs, doses) it flagged none;
-`test_p3_clinical_numbers_are_not_ids` keeps a sample of them as allow evidence.
+False positives matter too. The detector requires a valid check digit and joins split digits only when
+the groups use one repeated separator and add up to exactly nine digits: it flags none of 5,000 generated
+clinical lines (`test_p3_no_false_positives_in_synthetic_clinical_text`). P3.2 needs no detector, and P1.2
+leaves agents that have seen no PII alone.
 
 ## 7. Residual risk (honest)
 
-### What we closed after red-teaming our first version
+### What we closed after red-teaming our own versions
 
-| Gap in v1 | Fix | Proof |
+| Gap | Fix | Proof |
 |---|---|---|
-| A base64-encoded ID passed P3 | detector views: base64/base64url (incl. glued and chunked), hex, %-escapes, HTML entities, nested up to 3 levels | 16-case test, demo beat 7 |
-| An ID split by spaces passed P3 | split view: groups joined by one repeated separator | same test, demo beat 8 |
+| A base64-encoded or space-separated ID passed P3 | detector views: base64 (incl. glued and chunked), hex, %-escapes, HTML entities, nested, and groups joined by one separator | 16-case test, demo beats 7 and 14 |
 | One physician step-up allowed any prescription for 5 minutes | P2 reworded to "for that exact prescription"; step-up bound to the call's arguments, single use | P2 tests, demo beats 4–5 |
-| PII read at 18:59 could be sent at 19:30 | new clause P1.2; the PEP records what each session read | P1.2 tests, demo beats 19–21 |
-| *(found while fixing)* our own demo script fetched patient 1001's full record from the FHIR server at 22:30: P1 guarded only `get_patient_record` | the catalog declares that the FHIR host serves the same records (`served_by`), so P1.1 covers `http_fetch` and the proxy's `net.connect` | `test_p1_fetching_the_record_server…`, egress night tests, demo beats 11 and 18 |
-| *(found while fixing)* an ID sent as a JSON number or as a dictionary key was never scanned | the detectors scan numbers and keys, and redact them in the audit log | `test_p3_ids_as_json_numbers_or_keys_still_count` |
+| PII read at 18:59 could be sent at 19:30 | new clause P1.2 | P1.2 tests, demo beat 26 |
+| An ID split over two messages, in words, mixed with letters or padded passed to research: no content filter catches every spelling | new clause P3.2: closed-list fields only, no free text | demo beats 8–12 |
+| A new session forgot that the agent had read PII | P1.2 reworded from "a session" to "an agent … in any session"; messages pass the exposure on; survives restarts | demo beats 27–28 |
+| Our own demo script fetched patient 1001's full record from the FHIR server at 22:30: P1 guarded only `get_patient_record` | the catalog declares which host serves the records (`served_by`) | demo beats 15 and 24 |
+| `labs.shfela.internal` was an alias of the FHIR container, so it served the same record unguarded | a separate lab-results service with no identities in it | demo beat 16 |
+| A script could read what another agent's script left in `/tmp`, or its session id from `/proc` | one script at a time, a full wipe in between, attribution by the PEP | demo beat 29 |
+| `cc=research`, `research-team` or an undeclared argument went through | default deny covers arguments and recipients | address and argument tests |
+| The research agent could simply read the identities itself in the daytime | new clause P3.3 | P3.3 tests, demo beat 13 |
+| `http://evil.example\@labs.shfela.internal/`: Python reads labs, a browser reads evil.example | a URL must have one reading, whoever parses it | `test_p4_a_url_must_have_one_reading` (13 cases) |
+| A policy under a mistyped heading disappeared without a word | the compiler reports everything it does not use | `test_a_policy_is_never_skipped_silently` |
 
 ### What is still open
 
 Pinned as strict `xfail` tests in `tests/test_known_gaps.py` where they can be shown in code:
 
-1. **Content inspection is per message.** An ID split across two messages to the research agent passes,
-   and so does an ID spelled out in words, mixed with letters, or padded with an extra digit. Any
-   content filter can be beaten by a sender and receiver that agree on a code; the structural fix is
-   to give the research agent data only through a de-identification tool. *(xfail ×4, demo beat 22)*
-2. **P1.2 follows the session, not the data.** PII the agent carries into a new session (its own memory
-   or notes outside the gateway) is not tracked. Mitigation outside policyc: no cross-session memory
-   for agents that read PII, sessions that end with the shift. *(xfail)*
-3. **P1.2 is deliberately coarse.** After 19:00, a session that read PII cannot send, log, run scripts or
-   use the network at all, even for unrelated work; break-glass is the escape hatch, and a new session
-   is the normal one. We chose blocking some legitimate work over tracking data that an LLM rephrases.
-4. **The allowlist is not DLP.** A script may write data *into* `fhir.shfela.internal` or any port on it.
-5. **The catalog is trusted.** A field holding PII but not labeled `PII` (free-text notes), or a host
-   serving patient data but not declared in `served_by` (only FHIR is), is not protected by P1;
-   recipient aliases are safe only if the message backend uses the catalog's names.
-6. **The chain is tamper-evident, not tamper-proof.** Someone with write access can truncate the tail
+1. **A covert channel in the allowed values.** A sender and a receiver that agreed on a code can spell an
+   ID through the *choice* of valid reports; the demo does it with nine (one digit each). A report can take
+   4,887 forms, about 12 bits, so three are enough for one ID. Closed lists make this narrow and
+   visible in the audit log, not impossible. The structural fix is to stop letting the agent choose:
+   the gateway would fill in the values from the record itself, with a limit per patient and hour.
+   *(xfail, demo beat 32)*
+2. **Logs still take free text.** Staff need readable logs, so there P3.1 relies on the detector, and an ID
+   in words, mixed with letters, padded, or split over two lines passes. The same sentence form works for
+   logs ("Logs may contain only the closed-list fields …") if the hospital decides to give up free
+   text there. *(xfail ×4, demo beat 31)*
+3. **The gateway knows only what passes through it.** PII that a nurse types into the chat, or that sits in
+   a field the catalog does not label, is not tracked by P1.2. *(xfail)*
+4. **P1.2 is deliberately coarse.** After 19:00 an agent that has seen PII cannot send, log, run scripts or
+   use the network at all, even for unrelated work, until morning, break-glass or a recorded memory
+   wipe. We chose that over trying to follow data that a language model rephrases. Giving each ward or
+   shift its own agent identity keeps the effect small.
+5. **The allowlist is not DLP.** A script may write data *into* an allowlisted host, on any port, where
+   another agent could read it.
+6. **The catalog and the staff are trusted.** A host that serves patient data must be declared in
+   `served_by` under every name it has; inside a TLS tunnel the proxy sees only host and port. A
+   recorded memory wipe or step-up is believed.
+7. **The sandbox shares a machine.** It is one container, wiped between scripts, not one per script. From an
+   internal network a script can still reach services that listen on the container host itself; on Docker
+   28+ the network option `com.docker.network.bridge.gateway_mode_ipv4: isolated` closes that (we checked
+   it, but older engines and Podman do not have it, so it is not the default). Docker before 26 forwarded
+   DNS lookups out of internal networks (CVE-2024-29018); demo beat 19 is there to catch that.
+8. **The chain is tamper-evident, not tamper-proof.** Someone with write access can truncate the tail
    or rebuild the whole chain; ship the head hash to separate storage to close this.
-7. **Grammar coverage.** Phrasings outside the grammar fail to compile; a human must rephrase them.
+9. **Grammar coverage.** Phrasings outside the grammar fail to compile; a human must rephrase them.
    That is the intended trade-off, but it is a usability cost.
-8. **Detector limits.** IDs written without their leading zero are not matched; a value that needs more
-   than the decoding budget is treated as containing an ID (fail closed), which could block an
-   unusually large, heavily encoded message.
+10. **Detector limits.** IDs written without their leading zero are not matched; a value that needs more
+    than the decoding budget is treated as containing an ID (fail closed), which could block an
+    unusually large, heavily encoded message.
 
 ## 8. Why no LLM in the compile path
 
@@ -223,7 +278,8 @@ controlled grammar, which a human accepts into `policies/` and the deterministic
 
 | Criterion | Where |
 |---|---|
-| Policies correctly translated (~40% of security) | IR with source spans and assumptions; `policyc explain` back-translation; exact-intent tests per control; edit-the-English tests; organizers' samples compiled unchanged |
-| Controls that actually enforce (~40%) | PEP + egress proxy + internal networks; 22-beat end-to-end demo against the real containers; our own gaps red-teamed and closed (§7) |
+| Policies correctly translated (~40% of security) | IR with source spans and assumptions; `policyc explain` back-translation; exact-intent and edit-the-English tests; organizers' samples compiled unchanged |
+| Controls that actually enforce (~40%) | PEP + egress proxy + internal networks; 32-beat end-to-end demo against the real containers; our own gaps red-teamed and closed (§7) |
 | Audit / evidence quality (~20%) | hash-chained, redacted audit with clause quotes; generated `EVIDENCE.md` (clause → control → proof); `TRACE.md` with real output |
-| Code quality & minimalism | standard library only, ~2,000 lines of Python, one image for every role |
+| Bonus: an automated test that proves the control holds | `policyc prove` writes 157 of them from the IR, and a mutation check shows they notice a weakened control |
+| Code quality & minimalism | standard library only, about 2,700 lines of Python including docstrings, one image for every role |

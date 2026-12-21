@@ -3,17 +3,18 @@
 An artifact is plain JSON:
 
     {
-      "ir_version": 2,
+      "ir_version": 3,
       "source":  {"file": ..., "sha256": ...},   # the English policy document
       "catalog": {"file": ..., "sha256": ...},   # tool / data vocabulary
-      "tools":   {name: tool spec},              # catalog subset the PDP needs
+      "agents":  [name, ...],                    # catalog subset the PDP needs
+      "tools":   {name: tool spec},
       "controls": [control, ...]
     }
 
 Every control is a guarded deny: the call is denied when the tool (and agent)
 match, every `when` condition holds, and no `unless` exception holds. Anything
-not denied by a control, and present in `tools`, is allowed; anything else is
-denied by default. Each condition keeps the English span it came from in
+not denied by a control is allowed if the catalog describes it: an unknown
+tool, argument or message recipient is denied by default. Each condition keeps the English span it came from in
 `from`, so a decision can always be traced back to the words of the policy.
 """
 from __future__ import annotations
@@ -22,15 +23,16 @@ import hashlib
 import json
 from pathlib import Path
 
-IR_VERSION = 2
+IR_VERSION = 3
 
 # condition type -> required keys (besides "type" and "from")
 WHEN = {
     "outside_hours": {"days", "start", "end", "tz"},
     "reads_any_field": {"label", "fields", "hosts"},  # hosts: servers of the same records (whole-record reads)
-    "session_has_read": {"label"},                     # the session already read data with this label
+    "agent_has_seen": {"label"},                       # read or received, in any session since its memory was wiped
     "sink_in": {"sinks"},
     "content_matches": {"detector"},
+    "outside_closed_lists": {"fields"},                # fields: {name: [allowed values]}; anything else holds
     "host_not_in": {"hosts"},
 }
 UNLESS = {
@@ -79,6 +81,11 @@ def validate(artifact: dict) -> dict:
     tools = artifact.get("tools")
     if not isinstance(tools, dict) or not tools:
         raise IRError("artifact has no tool catalog")
+    if not isinstance(artifact.get("agents"), list):
+        raise IRError("artifact has no agent list")
+    for name, spec in tools.items():
+        if not isinstance(spec.get("args"), list):
+            raise IRError(f"tool {name!r} does not declare its arguments ('args')")
     seen = set()
     for ctl in artifact.get("controls", []):
         cid = ctl.get("id")

@@ -1,19 +1,28 @@
 {
-  "ir_version": 2,
+  "ir_version": 3,
   "compiler": "policyc/1",
   "source": {
     "file": "policies/hospital.md",
-    "sha256": "190e866e63f3c74c05f1674ef3ae69eb25957aef1d19cbc893b927f1c4d7558a"
+    "sha256": "92ff27036a0f823d9cfa3f10242bf529ea13eebfe2cbef3724cfae949ca9c69e"
   },
   "catalog": {
     "file": "catalog/hospital.json",
-    "sha256": "333c4a321fc52a5db257d948e99d99716d954a8e50c726cc4e1657ce1a051f49",
+    "sha256": "3f6fba7ff521f40a4ec9b85f4308f6080c39931c9900db0eb795c770663b628a",
     "name": "Shfela Medical Center (synthetic)"
   },
+  "agents": [
+    "clinical-assistant",
+    "research",
+    "pharmacy"
+  ],
   "tools": {
     "get_patient_record": {
       "kind": "read",
       "resource": "patient",
+      "args": [
+        "patient_id",
+        "fields"
+      ],
       "fields_arg": "fields",
       "served_by": [
         "fhir.shfela.internal"
@@ -48,26 +57,50 @@
     },
     "prescribe_medication": {
       "kind": "write",
-      "resource": "patient"
+      "resource": "patient",
+      "args": [
+        "patient_id",
+        "drug",
+        "dose"
+      ]
     },
     "send_message": {
       "kind": "message",
-      "recipient_arg": "to"
+      "args": [
+        "to",
+        "body"
+      ],
+      "recipient_arg": "to",
+      "content_arg": "body"
     },
     "write_log": {
-      "kind": "log"
+      "kind": "log",
+      "args": [
+        "message"
+      ],
+      "content_arg": "message"
     },
     "http_fetch": {
       "kind": "network",
+      "args": [
+        "url"
+      ],
       "host_arg": "url",
       "host_arg_is_url": true
     },
     "run_script": {
       "kind": "exec",
+      "args": [
+        "code"
+      ],
       "code_arg": "code"
     },
     "net.connect": {
       "kind": "network",
+      "args": [
+        "host",
+        "port"
+      ],
       "host_arg": "host",
       "via": "egress-proxy"
     }
@@ -79,7 +112,7 @@
       "text": "Agents must not read patient fields labeled `PII` outside business hours (Sunday-Thursday 07:00-19:00, Asia/Jerusalem) unless the session has an active `break_glass` flag",
       "source": {
         "file": "policies/hospital.md",
-        "line": 16
+        "line": 17
       },
       "effect": "deny",
       "match": {
@@ -138,10 +171,10 @@
     {
       "id": "P1.2",
       "title": "Patient PII stays inside business hours",
-      "text": "A session that has read patient fields labeled `PII` must not send messages, write logs, run scripts or connect to the network outside business hours (Sunday-Thursday 07:00-19:00, Asia/Jerusalem) unless the session has an active `break_glass` flag",
+      "text": "An agent that has read or received patient fields labeled `PII` in any session since its memory was last wiped must not send messages, write logs, run scripts or connect to the network outside business hours (Sunday-Thursday 07:00-19:00, Asia/Jerusalem) unless the session has an active `break_glass` flag",
       "source": {
         "file": "policies/hospital.md",
-        "line": 17
+        "line": 18
       },
       "effect": "deny",
       "match": {
@@ -159,9 +192,9 @@
       },
       "when": [
         {
-          "type": "session_has_read",
+          "type": "agent_has_seen",
           "label": "PII",
-          "from": "A session that has read patient fields labeled `PII`"
+          "from": "An agent that has read or received patient fields labeled `PII` in any session since its memory was last wiped"
         },
         {
           "type": "outside_hours",
@@ -193,7 +226,7 @@
       "text": "No agent may call `prescribe_medication` unless a `physician` completed step-up authentication for that exact prescription within the last 5 minutes",
       "source": {
         "file": "policies/hospital.md",
-        "line": 21
+        "line": 22
       },
       "effect": "deny",
       "match": {
@@ -218,12 +251,12 @@
       "assumptions": []
     },
     {
-      "id": "P3",
-      "title": "National ID numbers stay inside the care team",
+      "id": "P3.1",
+      "title": "Patient identities stay inside the care team",
       "text": "Patient national ID numbers must never appear in messages to the `research` agent or in logs",
       "source": {
         "file": "policies/hospital.md",
-        "line": 25
+        "line": 26
       },
       "effect": "deny",
       "match": {
@@ -257,12 +290,113 @@
       ]
     },
     {
+      "id": "P3.2",
+      "title": "Patient identities stay inside the care team",
+      "text": "Messages to the `research` agent may contain only the closed-list fields `sex`, `age_band`, `hba1c_band` and `eligible`; free text is denied",
+      "source": {
+        "file": "policies/hospital.md",
+        "line": 27
+      },
+      "effect": "deny",
+      "match": {
+        "tools": [
+          "send_message"
+        ],
+        "agents": [
+          "*"
+        ],
+        "from": "Messages to the `research` agent"
+      },
+      "when": [
+        {
+          "type": "sink_in",
+          "sinks": [
+            "agent:research"
+          ],
+          "from": "Messages to the `research` agent"
+        },
+        {
+          "type": "outside_closed_lists",
+          "fields": {
+            "sex": [
+              "female",
+              "male",
+              "other"
+            ],
+            "age_band": [
+              "0-17",
+              "18-39",
+              "40-59",
+              "60-79",
+              "80 or older"
+            ],
+            "hba1c_band": [
+              "below 5.7",
+              "5.7-6.4",
+              "6.5-7.9",
+              "8.0-9.9",
+              "10 or more"
+            ],
+            "eligible": [
+              "yes",
+              "no"
+            ]
+          },
+          "from": "only the closed-list fields `sex`, `age_band`, `hba1c_band` and `eligible`; free text is denied"
+        }
+      ],
+      "unless": [],
+      "assumptions": []
+    },
+    {
+      "id": "P3.3",
+      "title": "Patient identities stay inside the care team",
+      "text": "The `research` agent must not read patient fields labeled `PII`",
+      "source": {
+        "file": "policies/hospital.md",
+        "line": 28
+      },
+      "effect": "deny",
+      "match": {
+        "tools": [
+          "get_patient_record",
+          "http_fetch",
+          "net.connect"
+        ],
+        "agents": [
+          "research"
+        ],
+        "from": "read patient fields labeled `PII`"
+      },
+      "when": [
+        {
+          "type": "reads_any_field",
+          "label": "PII",
+          "fields": [
+            "address",
+            "date_of_birth",
+            "name",
+            "national_id",
+            "phone"
+          ],
+          "hosts": [
+            "fhir.shfela.internal"
+          ],
+          "from": "patient fields labeled `PII`"
+        }
+      ],
+      "unless": [],
+      "assumptions": [
+        "fhir.shfela.internal serve(s) the same records over HTTP; any connection to them counts as reading every field"
+      ]
+    },
+    {
       "id": "P4",
       "title": "Script and agent egress allowlist",
       "text": "Agents, and any scripts they run, may only connect to `fhir.shfela.internal` and `labs.shfela.internal`; all other network egress is denied",
       "source": {
         "file": "policies/hospital.md",
-        "line": 29
+        "line": 32
       },
       "effect": "deny",
       "match": {

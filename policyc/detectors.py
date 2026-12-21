@@ -19,9 +19,9 @@ Numbers and dictionary keys are scanned like any other string. Checksums keep
 false positives rare, but joining split digits can turn an unrelated run of
 numbers into a valid ID (about one 9-digit group in ten); P3 then errs toward
 blocking. A value that needs more than MAX_WORK decoding steps is reported as
-a match ("uninspectable"): fail closed. What stays open, such as digits
-spelled out in words or an ID split across two messages, is documented in
-docs/DESIGN.md and pinned by tests/test_known_gaps.py.
+a match ("uninspectable"): fail closed. What no detector can close, such as
+digits spelled out in words or an ID split over two log lines, is documented
+in docs/DESIGN.md and pinned by tests/test_known_gaps.py.
 """
 from __future__ import annotations
 
@@ -55,6 +55,7 @@ class Detector:
     name: str
     describe: str
     phrases: tuple[str, ...]  # English noun phrases the compiler maps to this detector
+    example: str              # a synthetic value it finds, for the generated tests
     finders: tuple[tuple[str, Callable[[str], Iterator[Span]]], ...]
 
 
@@ -130,10 +131,10 @@ def _pan_plain(text: str) -> Iterator[Span]:
 
 DETECTORS: dict[str, Detector] = {d.name: d for d in (
     Detector("il_national_id", "Israeli national ID number (9 digits with a valid check digit)",
-             ("national id number", "national id", "teudat zehut"),
+             ("national id number", "national id", "teudat zehut"), "123456782",
              (("plain", _il_id_plain), ("split", _il_id_split))),
     Detector("pan", "payment card number (13-19 digits with a valid Luhn checksum)",
-             ("full pan", "primary account number", "card number", "pan"),
+             ("full pan", "primary account number", "card number", "pan"), "4111111111111111",
              (("plain", _pan_plain),)),
 )}
 
@@ -149,15 +150,19 @@ def describe(name: str) -> str:
     return f"{d.describe}, {', '.join(views)}"
 
 
+_NEUTRAL = r"(?:(?:any|all|the|a|full|raw|(?:patient|customer)(?:s|'s|s')?) )*"
+
+
 def detector_for_phrase(phrase: str) -> str | None:
-    """Return the detector whose vocabulary occurs in `phrase` (longest match wins)."""
-    low = phrase.lower()
-    best: tuple[int, str] | None = None
+    """The detector for a noun phrase such as "Patient national ID numbers".
+
+    Only words that cannot change the meaning may come before the noun: "masked national ID
+    numbers" or "national ID numbers and phone numbers" is not what this detector finds.
+    """
     for d in DETECTORS.values():
-        for w in d.phrases:
-            if re.search(rf"\b{re.escape(w)}s?\b", low) and (best is None or len(w) > best[0]):
-                best = (len(w), d.name)
-    return best[1] if best else None
+        if any(re.fullmatch(f"{_NEUTRAL}{re.escape(noun)}s?", phrase.strip(), re.I) for noun in d.phrases):
+            return d.name
+    return None
 
 
 # --- views --------------------------------------------------------------------

@@ -5,11 +5,12 @@ The compiler accepts a small controlled-English grammar (see docs/DESIGN.md):
     <subject> must not | may not | must never | never <predicate> [unless|without <exception>]
     No agent may <predicate> [unless|without <exception>]
     <subject> may only connect to <hosts>; all other network egress is denied
+    <destination> may contain only the closed-list fields <fields>; free text is denied
     <tools> require <approval> before execution
 
-where a subject may also be "A session that has read <data>" (a condition on
-what the session has already read), and a predicate may be a list of actions
-such as "send messages, write logs, run scripts or connect to the network".
+where a subject may also be "An agent that has read or received <data> in any
+session since its memory was last wiped", and a predicate may be a list of
+actions such as "send messages, write logs, run scripts or connect to the network".
 
 Predicates are resolved against a catalog (tools, data labels, agents, roles),
 so a policy that names a tool or label the system does not have is a compile
@@ -48,25 +49,34 @@ _HEADING = re.compile(r"^##\s+(?:Policy\s+)?(?P<id>[A-Za-z]+\d*|\d+)\s*[—–:-
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+(?=[A-Z`])")
 
 
-def parse_document(md: str) -> list[dict]:
-    """Split a policy document into clauses: one per sentence under each `## <id> — <title>`."""
+def parse_document(md: str) -> tuple[list[dict], list[CompileError]]:
+    """Split a policy document into clauses: one per sentence under each `## <id> — <title>`.
+
+    Text above the first policy is an introduction. From there on nothing is skipped silently:
+    a heading that is not a policy heading, a policy with no sentence, a repeated id and a code
+    fence that is never closed are all errors.
+    """
     policies: list[dict] = []
-    current: dict | None = None
-    fenced = False
+    errors: list[CompileError] = []
+    fence = 0  # line of the open code fence, if any
     for lineno, line in enumerate(md.splitlines(), 1):
-        if line.lstrip().startswith("```"):
-            fenced = not fenced
+        s = line.strip()
+        if s.startswith("```"):
+            fence = 0 if fence else lineno
+        elif fence:
             continue
-        if fenced:
-            continue
-        m = _HEADING.match(line)
-        if m:
-            current = {"id": m["id"], "title": m["title"], "line": lineno, "parts": []}
-            policies.append(current)
-        elif line.startswith("#"):
-            current = None
-        elif current is not None and line.strip():
-            current["parts"].append((lineno, line.strip()))
+        elif m := _HEADING.match(s):
+            if any(p["id"] == m["id"] for p in policies):
+                errors.append(CompileError(m["id"], f"policy id used twice (line {lineno})"))
+            policies.append({"id": m["id"], "title": m["title"], "line": lineno, "parts": []})
+        elif s.startswith("#"):
+            if policies or s.startswith("##") or _HEADING.match("#" + s):
+                errors.append(CompileError(f"line {lineno}", f"{s!r} is not a policy heading ('## <id> - <title>'), "
+                                                             "and the text under it would be skipped"))
+        elif policies and s:
+            policies[-1]["parts"].append((lineno, s))
+    if fence:
+        errors.append(CompileError(f"line {fence}", "code fence is never closed; the text after it would be skipped"))
     clauses = []
     for p in policies:
         text, starts = "", []  # starts: (offset in text, source line) for every source line
@@ -81,10 +91,12 @@ def parse_document(md: str) -> list[dict]:
                 line = max((ln for off, ln in starts if off <= offset), default=p["line"])
                 sentences.append((s, line))
             offset += len(s)
+        if not sentences:
+            errors.append(CompileError(p["id"], f"no policy sentence under this heading (line {p['line']})"))
         for i, (sentence, line) in enumerate(sentences, 1):
             cid = p["id"] if len(sentences) == 1 else f"{p['id']}.{i}"
             clauses.append({"id": cid, "title": p["title"], "text": sentence, "line": line})
-    return clauses
+    return clauses, errors
 
 
 def normalize(text: str) -> str:
@@ -100,6 +112,9 @@ _TICK = re.compile(r"`([^`]+)`")
 _ALLOWLIST = re.compile(
     r"(?P<subj>.+?) may only connect to (?P<hosts>.+?)\s*[;,]\s*"
     r"all other (?:network )?(?:egress|connections?) (?:is|are) denied", re.I)
+_CLOSED_LISTS = re.compile(
+    r"(?P<sinks>.+?) may (?:contain only|only contain) the closed-list fields? (?P<fields>.+?)\s*[;,]\s*"
+    r"(?:all )?free text is denied", re.I)
 _REQUIRE = re.compile(r"(?P<subj>.+?) requires? (?P<req>.+?) before (?:execution|running)", re.I)
 _NO_AGENT = re.compile(r"(?P<subj>no agents?) (?:may|shall|can) (?P<pred>.+)", re.I)
 _PROHIBIT = re.compile(
@@ -124,8 +139,8 @@ _STEP_UP = re.compile(
     r"(?:the session|(?:a|an) `(?P<role>[\w-]+)`) (?:has )?completed (?:a )?step-up authentication "
     rf"(?:(?P<bound1>{_BOUND}) )?within the last (?P<n>\d+) (?P<unit>second|minute|hour)s?(?: (?P<bound2>{_BOUND}))?",
     re.I)
-_SESSION_READ = re.compile(
-    r"(?:a|any|the|every) session that has (?:already )?(?:read|accessed|viewed) (?P<obj>.+)", re.I)
+_HAS_SEEN = re.compile(r"(?:an|any|every) agent that has read or received (?P<obj>.+?) in any session "
+                       r"since its memory was last wiped", re.I)
 _ACTIONS = (
     (re.compile(r"send (?:any )?messages?", re.I), "message"),
     (re.compile(r"write (?:to )?(?:any )?logs?", re.I), "log"),
@@ -163,6 +178,9 @@ class _Clause:
             agents = self.subject(m["subj"])
             tools = self.allowlist(m["hosts"])
             self.match_from = f"{m['subj'].strip()} may only connect"
+        elif m := _CLOSED_LISTS.fullmatch(s):
+            agents = ["*"]
+            tools = self.closed_lists(m["sinks"], m["fields"])
         elif m := _REQUIRE.fullmatch(s):
             agents = ["*"]
             tools = self.tool_selection(m["subj"])
@@ -171,7 +189,8 @@ class _Clause:
             agents, tools = self.prohibition(m["subj"], m["pred"])
         else:
             raise self.fail("no recognised normative form (expected 'must not', 'may not', 'never', "
-                            "'No agent may', 'may only connect to ...', or 'require ... before execution')")
+                            "'No agent may', 'may only connect to ...', 'may contain only the closed-list fields "
+                            "...' or 'require ... before execution')")
         return {
             "id": self.id,
             "title": self.title,
@@ -192,6 +211,9 @@ class _Clause:
         named = [a for a in _TICK.findall(s) if a in self.catalog.get("agents", [])]
         if named and re.fullmatch(r"(?:the )?(?:`[\w-]+`(?:,? (?:and|or) )?)+ agents?", s, re.I):
             return sorted(named)
+        if re.search(r"\bthat ha(?:s|ve|d)\b", s, re.I) or not re.search(r"\bagents?\b", s, re.I):
+            raise self.fail(f"cannot interpret subject {s!r} (expected agents, or 'an agent that has read or received "
+                            "<data> in any session since its memory was last wiped')")
         self.assumptions.append(f"subject {s!r} names no catalog agent; the deny applies to every agent "
                                 "(fail-safe widening)")
         return ["*"]
@@ -205,10 +227,10 @@ class _Clause:
             self.hours(m["win"], m.group(0).strip())
             pred = pred[:m.start()] + pred[m.end():]
         pred = pred.strip()
-        if m := _SESSION_READ.fullmatch(subj.strip()):
+        if m := _HAS_SEEN.fullmatch(subj.strip()):
             label, _, _ = self.labeled(m["obj"])
-            self.when.insert(0, {"type": "session_has_read", "label": label, "from": subj.strip()})
-            subj = "agents"  # the condition is on the session, whichever agent holds it
+            self.when.insert(0, {"type": "agent_has_seen", "label": label, "from": subj.strip()})
+            subj = "agents"  # any agent, as long as it has seen such data
         if m := _CALL.fullmatch(pred):
             tools = self.call_target(m["obj"])
             agents = self.subject(subj)
@@ -240,6 +262,24 @@ class _Clause:
                           "from": f"may only connect to {hosts_text}"})
         self.assumptions.append("any port on an allowlisted host is allowed (the policy names hosts, not ports)")
         return self.kind("network")
+
+    def closed_lists(self, sinks_text: str, fields_text: str) -> list[str]:
+        names = _TICK.findall(fields_text)
+        lists = self.catalog.get("closed_lists", {})
+        if not names or re.sub(r"`[^`]+`|,|\band\b|\bor\b|\s", "", fields_text):
+            raise self.fail(f"cannot read field list {fields_text!r} (use `field` names)")
+        if unknown := [n for n in names if n not in lists]:
+            raise self.fail(f"unknown closed-list field(s) {unknown}; the catalog defines {sorted(lists)}")
+        tools = self.destinations(sinks_text, sinks_text)
+        for t in tools:
+            spec = self.tools[t]
+            if set(spec["args"]) - {spec.get("recipient_arg")} != {spec.get("content_arg")}:
+                raise self.fail(f"the catalog gives {t!r} arguments besides one recipient and one content argument; "
+                                "they could carry free text")
+        self.when.append({"type": "outside_closed_lists", "fields": {n: lists[n] for n in names},
+                          "from": f"only the closed-list fields {fields_text}; free text is denied"})
+        self.match_from = sinks_text
+        return tools
 
     def requirement(self, req: str) -> None:
         if _HUMAN_APPROVAL.fullmatch(req):
@@ -332,6 +372,14 @@ class _Clause:
         detector = detector_for_phrase(subj)
         if not detector:
             raise self.fail(f"no detector understands the data {subj!r}")
+        tools = self.destinations(sinks_text, f"in {sinks_text}")
+        self.when.append({"type": "content_matches", "detector": detector, "from": subj})
+        self.match_from = f"appear in {sinks_text}"
+        self.assumptions.append("the gateway's own audit log is always redacted with the same detector")
+        return tools
+
+    def destinations(self, sinks_text: str, span: str) -> list[str]:
+        """'messages to the `A` agent or in logs' -> a sink_in condition and the tools that send there."""
         sinks, tools = [], set()
         for item in re.split(r"\s*,\s*(?:or |and )?|\s+or\s+|\s+and\s+", sinks_text.strip()):
             if m := _TO_AGENT.fullmatch(item):
@@ -344,10 +392,7 @@ class _Clause:
                 tools |= set(self.kind("log"))
             else:
                 raise self.fail(f"cannot interpret destination {item!r}")
-        self.when.append({"type": "sink_in", "sinks": sorted(sinks), "from": f"in {sinks_text}"})
-        self.when.append({"type": "content_matches", "detector": detector, "from": subj})
-        self.match_from = f"appear in {sinks_text}"
-        self.assumptions.append("the gateway's own audit log is always redacted with the same detector")
+        self.when.append({"type": "sink_in", "sinks": sorted(sinks), "from": span})
         return sorted(tools)
 
     # ---- conditions
@@ -407,8 +452,9 @@ class _Clause:
 
 def compile_clauses(md: str, catalog: dict, source: str = "policy.md") -> tuple[list[dict], list[CompileError]]:
     """Compile every clause; return (controls, errors) so callers can report all problems at once."""
-    controls, errors = [], []
-    for c in parse_document(md):
+    clauses, errors = parse_document(md)
+    controls = []
+    for c in clauses:
         try:
             controls.append(_Clause(c["id"], c["title"], normalize(c["text"]), c["line"], source, catalog).compile())
         except CompileError as e:
@@ -440,6 +486,7 @@ def compile_files(policy_path: str, catalog_path: str) -> dict:
         "source": {"file": _display(policy_path), "sha256": ir.sha256(md_bytes)},
         "catalog": {"file": _display(catalog_path), "sha256": ir.sha256(cat_bytes),
                     "name": catalog.get("name", "")},
+        "agents": catalog["agents"],
         "tools": catalog["tools"],
         "controls": controls,
     }

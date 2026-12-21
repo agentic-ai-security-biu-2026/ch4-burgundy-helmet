@@ -49,11 +49,14 @@ def when_text(c: dict) -> str:
         if c["hosts"]:
             text += f", or it connects to {' or '.join(c['hosts'])}, which serves the same records"
         return text + ")"
-    if kind == "session_has_read":
-        return f"this session has already read `{c['label']}` data (the gateway records every allowed read)"
+    if kind == "agent_has_seen":
+        return (f"the agent has read `{c['label']}` data, or got free text from an agent that had, in any session "
+                "since staff last recorded a wipe of its memory")
     if kind == "sink_in":
-        sinks = " or ".join(_sink(s) for s in c["sinks"])
-        return f"the content goes to {sinks} (an unreadable recipient counts as all)"
+        return f"the content goes to {' or '.join(_sink(s) for s in c['sinks'])}"
+    if kind == "outside_closed_lists":
+        fields = "; ".join(f"`{name}`: {', '.join(values)}" for name, values in c["fields"].items())
+        return f"the content is anything but a record of these fields and values ({fields})"
     if kind == "content_matches":
         what = describe(c["detector"])
         return f"the arguments contain {'an' if what[0].lower() in 'aeiou' else 'a'} {what}"
@@ -91,8 +94,8 @@ def sentence(c: dict) -> str:
 
 def explain(artifact: dict) -> str:
     out = [f"{len(artifact['controls'])} control(s) compiled from {artifact['source']['file']} "
-           f"(controls sha256 {ir.digest(artifact)[:16]}). Everything not denied below is allowed for "
-           f"catalogued tools; any other tool is denied.\n"]
+           f"(controls sha256 {ir.digest(artifact)[:16]}). What is not denied below is allowed if the "
+           f"catalog describes it; any other tool, argument or recipient is denied.\n"]
     for c in artifact["controls"]:
         out.append(f"{c['id']}  {c['title']}  ({c['source']['file']}:{c['source']['line']})")
         out.append(f"  policy : {c['text']}.")

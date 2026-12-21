@@ -44,7 +44,7 @@ def _results(artifact: dict) -> dict:
         tests.append({"id": f"tests/t.py::test_{key}", "file": "tests/t.py", "line": 1, "doc": "",
                       "outcome": "passed", "proves": [[key, "deny"]], "xfail_reason": None})
     tests.append({"id": "tests/t.py::test_gap", "file": "tests/t.py", "line": 1, "doc": "", "outcome": "xfailed",
-                  "proves": [["P3", "gap"]], "xfail_reason": "split across two messages"})
+                  "proves": [["P3.2", "gap"]], "xfail_reason": "covert channel"})
     return {"summary": {"passed": len(tests) - 1, "xfailed": 1}, "tests": tests}
 
 
@@ -53,19 +53,19 @@ def test_the_matrix_only_claims_what_ran(artifact):
     """A failing proof turns its row and the overall verdict red; nothing is hand-written."""
     results = _results(artifact)
     text = render(artifact, results)
-    assert "**Overall: ✅" in text and "| **P1.2** |" in text and "split across two messages" in text
+    assert "**Overall: ✅" in text and "| **P1.2** |" in text and "covert channel" in text
     broken = copy.deepcopy(results)
     broken["tests"][4]["outcome"] = "failed"  # a deny test of the second control
     text = render(artifact, broken)
     assert "**Overall: ❌" in text and "0/1 ❌" in text
     demo = {"passed": 1, "total": 2, "beats": [
-        {"n": 1, "label": "x", "expect": "deny:P3", "ok": False, "verdict": "ALLOW", "proves": ["P3"]}]}
+        {"n": 1, "label": "x", "expect": "deny:P4", "ok": False, "verdict": "ALLOW", "proves": ["P4"]}]}
     assert "**Overall: ❌" in render(artifact, results, demo)
 
 
-def test_explain_prints_every_control_next_to_its_clause(capsys):
+def test_explain_prints_every_control_next_to_its_clause(artifact, capsys):
     assert main(["explain", "--controls", str(ROOT / "build/controls.json")]) == 0
     out = capsys.readouterr().out
-    for cid in ("P1.1", "P1.2", "P2", "P3", "P4"):
-        assert f"\n{cid}  " in out
-    assert out.count("  policy : ") == out.count("  control: ") == 5
+    ids = [c["id"] for c in artifact["controls"]]
+    assert all(f"\n{cid}  " in out for cid in ids)
+    assert out.count("  policy : ") == out.count("  control: ") == len(ids)

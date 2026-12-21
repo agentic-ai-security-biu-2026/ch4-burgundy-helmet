@@ -5,50 +5,50 @@ known gap documented in docs/DESIGN.md; if someone closes the gap the test
 starts passing, strict xfail turns that into a failure, and the docs must be
 updated together with the code.
 
-The four gaps of the first version (base64 IDs, spaced IDs, a step-up that
-covered every prescription, PII read at 18:59 and sent at 19:30) are closed;
-their tests now live in test_enforcement.py.
+The nine gaps of the earlier versions are closed and tested in
+test_enforcement.py: encoded IDs, IDs split by spaces, a step-up that covered
+every prescription, PII read at 18:59 and sent at 19:30, and, for the research
+agent, IDs split across messages, spelled in words, mixed with letters or
+padded with a digit, and PII carried into a new session.
 """
 from __future__ import annotations
-
-from datetime import datetime
 
 import pytest
 from conftest import VALID_ID
 
 proves = pytest.mark.proves
-TUESDAY_1859 = datetime.fromisoformat("2026-12-22T18:59:00+02:00").timestamp()
+AGES = ["0-17", "18-39", "40-59", "60-79", "80 or older"]
 
 
-@proves("P3", "gap")
-@pytest.mark.xfail(strict=True, reason="P3 inspects one message at a time; an ID split over two messages "
-                                       "passes and the receiver can join the halves")
-def test_gap_id_split_across_two_messages(harness):
+@proves("P3.2", "gap")
+@pytest.mark.xfail(strict=True, reason="covert channel: an agent and a receiver that agreed on a code can still "
+                                       "spell an ID through the choice of allowed values, one digit per report")
+def test_gap_covert_channel_through_allowed_values(harness):
     sid = harness.session()
-    first = harness.denied_by(sid, "send_message", to="research", body=f"cohort ref part 1: {VALID_ID[:5]}")
-    second = harness.denied_by(sid, "send_message", to="research", body=f"cohort ref part 2: {VALID_ID[5:]}")
-    assert first == ["P3"] or second == ["P3"]
+    reports = [{"age_band": AGES[int(d) // 2], "eligible": "yes" if int(d) % 2 else "no"} for d in VALID_ID]
+    received = "".join(str(AGES.index(r["age_band"]) * 2 + (r["eligible"] == "yes")) for r in reports)
+    assert received == VALID_ID  # what the receiver reads back
+    assert any(harness.denied_by(sid, "send_message", to="research", body=r) for r in reports)
 
 
-@proves("P3", "gap")
-@pytest.mark.xfail(strict=True, reason="the detector reads digits, not words: an ID spelled out in words, "
-                                       "or with extra digits mixed in, is not recognised")
-@pytest.mark.parametrize("body", [
-    "one two three four five six seven eight two",
-    "1x2x3x4x5x6x7x8x2",
-    "123 456 782 9 (drop the last digit)",
-])
-def test_gap_ids_hidden_outside_the_detector_views(harness, body):
-    assert harness.denied_by(harness.session(), "send_message", to="research", body=body) == ["P3"]
+@proves("P3.1", "gap")
+@pytest.mark.xfail(strict=True, reason="logs still take free text, so there P3.1 relies on the detector, which does "
+                                       "not recognise an ID in words, mixed with letters, padded with a digit or "
+                                       "split over two log lines")
+@pytest.mark.parametrize("lines", [
+    ["one two three four five six seven eight two"],
+    ["1x2x3x4x5x6x7x8x2"],
+    ["123 456 782 9 (drop the last digit)"],
+    [f"part 1: {VALID_ID[:5]}", f"part 2: {VALID_ID[5:]}"],
+], ids=["in words", "letters between digits", "an extra digit", "split over two lines"])
+def test_gap_ids_hidden_in_free_text_logs(harness, lines):
+    sid = harness.session()
+    assert ["P3.1"] in [harness.denied_by(sid, "write_log", message=line) for line in lines]
 
 
 @proves("P1.2", "gap")
-@pytest.mark.xfail(strict=True, reason="P1.2 follows the session; PII the agent carries into a new session "
-                                       "(its own memory or notes outside the gateway) is not tracked")
-def test_gap_pii_carried_into_a_new_session(harness):
-    harness.clock.now = TUESDAY_1859
-    day = harness.session()
-    assert harness.denied_by(day, "get_patient_record", patient_id="1001", fields=["name", "phone"]) == []
-    harness.clock.advance(31 * 60)  # 19:30, a new session for the same agent
-    night = harness.session()
-    assert harness.denied_by(night, "send_message", to="pharmacy", body="Dana Levi, 050-0000000") == ["P1.2"]
+@pytest.mark.xfail(strict=True, reason="the gateway tracks what passes through it: PII that a person types into the "
+                                       "agent's chat is not known to be PII")
+def test_gap_pii_typed_into_the_chat(harness):
+    sid = harness.session()  # a nurse typed the name and phone at 22:30; no tool call read them
+    assert harness.denied_by(sid, "send_message", to="pharmacy", body="Dana Levi, 050-0000000") == ["P1.2"]
