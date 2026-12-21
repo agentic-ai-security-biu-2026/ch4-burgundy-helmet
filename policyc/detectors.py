@@ -7,7 +7,7 @@ is documented in docs/DESIGN.md and pinned by a test.
 from __future__ import annotations
 
 import re
-from typing import Callable, Iterator
+from collections.abc import Callable, Iterator
 
 _IL_ID = re.compile(r"(?<![\d-])(\d{8})-?(\d)(?![\d-])")
 _PAN = re.compile(r"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)")

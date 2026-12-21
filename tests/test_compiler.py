@@ -4,12 +4,11 @@ from __future__ import annotations
 import json
 
 import pytest
+from conftest import ROOT, compile_repo
 
 from policyc import ir
 from policyc.__main__ import main
 from policyc.compiler import CompileFailed, compile_clauses, compile_files
-
-from conftest import ROOT, compile_repo
 
 HOSPITAL = json.loads((ROOT / "catalog/hospital.json").read_text())
 

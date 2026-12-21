@@ -11,7 +11,6 @@ import base64
 from datetime import datetime
 
 import pytest
-
 from conftest import VALID_ID
 
 from policyc.pdp import decide

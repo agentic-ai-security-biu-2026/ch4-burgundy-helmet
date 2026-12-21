@@ -103,6 +103,7 @@ _APPEAR = re.compile(r"appear in (?P<sinks>.+)", re.I)
 _TOOL_LIST = re.compile(r"(?:`[\w.-]+`(?:\s*,\s*(?:and |or )?|\s+(?:and|or)\s+)?)+(?:\s+tools?)?", re.I)
 _EXTERNAL = re.compile(r"external (?:\(non-allowlisted\) )?(?:apis|services|hosts|endpoints)", re.I)
 _LABELED = re.compile(r"(?:(?:patient|customer|any|all) )?fields labeled `(?P<label>[\w-]+)`", re.I)
+_TO_AGENT = re.compile(r"(?:in )?(?:messages?|chats?) (?:sent )?to the `(?P<agent>[\w-]+)` agent", re.I)
 _MUTATES = re.compile(r"any tool that (?:mutates|modifies|changes|writes) (?P<res>\w+) records", re.I)
 _STEP_UP = re.compile(
     r"(?:the session|(?:a|an) `(?P<role>[\w-]+)`) (?:has )?completed (?:a )?step-up authentication "
@@ -278,7 +279,7 @@ class _Clause:
             raise self.fail(f"no detector understands the data {subj!r}")
         sinks, tools = [], set()
         for item in re.split(r"\s*,\s*(?:or |and )?|\s+or\s+|\s+and\s+", sinks_text.strip()):
-            if m := re.fullmatch(r"(?:in )?(?:messages?|chats?) (?:sent )?to the `(?P<agent>[\w-]+)` agent", item, re.I):
+            if m := _TO_AGENT.fullmatch(item):
                 if m["agent"] not in self.catalog.get("agents", []):
                     raise self.fail(f"unknown agent {m['agent']!r}")
                 sinks.append(f"agent:{m['agent']}")

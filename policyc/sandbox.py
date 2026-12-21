@@ -44,8 +44,11 @@ def serve(token: str, proxy: str, host: str = "0.0.0.0", port: int = 8092) -> Th
             if self.path != "/run" or not ok:
                 code, out = (404, {"error": "not_found"}) if ok else (401, {"error": "unauthorized"})
             else:
-                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
-                code, out = 200, run_code(str(body.get("code", "")), body.get("session"), proxy)
+                try:
+                    body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+                    code, out = 200, run_code(str(body["code"]), body.get("session"), proxy)
+                except (ValueError, KeyError, TypeError):
+                    code, out = 400, {"error": "expected JSON {\"code\": ..., \"session\": ...}"}
             raw = json.dumps(out).encode()
             self.send_response(code)
             self.send_header("Content-Type", "application/json")

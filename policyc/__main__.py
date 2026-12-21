@@ -6,14 +6,15 @@ import json
 import os
 import sys
 import time
-from datetime import datetime, timezone
+from collections.abc import Callable
+from datetime import UTC, datetime
 
 from . import audit, emit, ir
 from .compiler import CompileFailed, compile_files
 from .pdp import Session, decide
 
 
-def _clock_from_env() -> tuple[callable, str]:
+def _clock_from_env() -> tuple[Callable[[], float], str]:
     """POLICYC_NOW pins the gateway's start time (demo/test only); the clock then runs normally."""
     pinned = os.environ.get("POLICYC_NOW")
     if not pinned:
@@ -93,7 +94,7 @@ def cmd_audit(a: argparse.Namespace) -> int:
         artifact, _ = ir.load(a.controls)
         clauses = {c["id"]: c for c in artifact["controls"]}
     for e in audit.entries(a.file):
-        when = datetime.fromtimestamp(e["ts"], timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
+        when = datetime.fromtimestamp(e["ts"], UTC).strftime("%Y-%m-%d %H:%M:%SZ")
         if e["event"] != "tool.call":
             detail = {k: v for k, v in e.items() if k not in ("seq", "ts", "event", "prev", "hash", "session")}
             print(f"#{e['seq']:<3} {when}  {e['event']:<15} {json.dumps(detail)}")

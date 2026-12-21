@@ -17,7 +17,7 @@ import socket
 import socketserver
 import urllib.error
 import urllib.request
-from typing import Callable
+from collections.abc import Callable
 from urllib.parse import urlsplit
 
 _DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -49,7 +49,7 @@ def pdp_client(pdp_url: str, token: str) -> Decider:
 
 class _Handler(socketserver.StreamRequestHandler):
     rbufsize = 0  # unbuffered, so no client bytes are stranded in a buffer before piping
-    server: "EgressProxy"
+    server: EgressProxy
 
     def handle(self) -> None:
         head = b""

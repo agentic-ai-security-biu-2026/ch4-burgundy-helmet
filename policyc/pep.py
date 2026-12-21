@@ -88,12 +88,14 @@ class Gateway:
         self.audit.append({"event": "session.end", "session": sid})
 
     # ---- data plane
-    def evaluate(self, sid: str | None, tool: str, args: object, *, via_proxy: bool, agent: str = "") -> tuple[Decision, dict]:
+    def evaluate(self, sid: str | None, tool: str, args: object, *, via_proxy: bool,
+                 agent: str = "") -> tuple[Decision, dict]:
         spec = self.artifact["tools"].get(tool, {})
         with self.lock:
             session = self.sessions.get(sid) if sid else None
             if via_proxy != (spec.get("via") == "egress-proxy"):
-                d = Decision(False, [{"control": "DEFAULT", "reason": f"tool {tool!r} is not callable on this endpoint"}])
+                d = Decision(False, [{"control": "DEFAULT",
+                                      "reason": f"tool {tool!r} is not callable on this endpoint"}])
             elif session is None and not via_proxy:
                 d = Decision(False, [{"control": "SESSION", "reason": "unknown or ended session"}])
             else:
