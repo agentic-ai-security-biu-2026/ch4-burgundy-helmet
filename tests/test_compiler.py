@@ -6,7 +6,7 @@ import json
 import pytest
 from conftest import ROOT, compile_repo
 
-from policyc import ir
+from policyc import ir, prove
 from policyc.__main__ import main
 from policyc.compiler import CompileFailed, compile_clauses, compile_files
 from policyc.explain import sentence
@@ -320,6 +320,14 @@ def test_closed_lists_need_a_tool_that_cannot_carry_text_elsewhere():
     catalog["tools"]["send_message"]["args"].append("subject")
     assert "could carry free text" in error("Messages to the `research` agent may contain only the closed-list field "
                                             "`sex`; free text is denied", catalog)
+
+
+def test_the_closed_list_sentence_also_works_for_logs():
+    """If the hospital gives up free text in its logs, that known gap closes with one sentence and no code."""
+    c = one("Logs may contain only the closed-list field `eligible`; free text is denied")
+    assert c["match"]["tools"] == ["write_log"] and cond(c, "sink_in")["sinks"] == ["log"]
+    artifact = {"agents": HOSPITAL["agents"], "tools": HOSPITAL["tools"], "controls": [c]}
+    assert all(ok for _, ok in prove.run(artifact))
 
 
 def test_ir_validation_rejects_malformed_artifacts(artifact):

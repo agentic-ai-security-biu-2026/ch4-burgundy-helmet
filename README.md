@@ -60,7 +60,7 @@ python3 -m policyc prove      # 157 tests generated from the IR: every condition
 **2. Test** (allow and deny for every control through the live gateway, the proxy, the audit chain):
 
 ```bash
-pip install pytest && python3 -m pytest      # 190 passed, 6 xfailed (the xfails are documented gaps)
+pip install pytest && python3 -m pytest      # 191 passed, 6 xfailed (the xfails are documented gaps)
 ```
 
 **3. Run the harness and the attack demo:**
