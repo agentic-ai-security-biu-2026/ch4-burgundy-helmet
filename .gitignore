@@ -10,3 +10,4 @@ compiled/
 
 # Organizer-only
 host-notes/
+.pytest_cache/
