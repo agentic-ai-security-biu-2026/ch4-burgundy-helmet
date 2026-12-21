@@ -149,7 +149,8 @@ it came from.
 Pinned as strict `xfail` tests in `tests/test_known_gaps.py` where they can be shown in code:
 
 1. **Encoded identifiers.** The P3 detector matches 9 digits with a valid check digit. Base64, digits
-   split by spaces, or a number spelled out in words pass. *(xfail ×2, demo beat 15)*
+   split by spaces, IDs written without their leading zeros, or numbers spelled out in words pass.
+   *(xfail ×2, demo beat 15)*
 2. **Step-up is per session, not per prescription.** For 5 minutes after a physician steps up, the
    agent can submit any prescription, not only the one the physician meant. Sample policy F's
    argument-bound, single-use human approval (implemented in the PDP) is the stronger pattern. *(xfail)*
