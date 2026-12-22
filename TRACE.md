@@ -2,12 +2,12 @@
 
 Real output, pasted unedited except where `…` marks a cut and in the `policyc check` answers, which are
 shortened to the decision, the control and the reason (the command also prints the clause and its line).
-The same cases are automated in `tests/` (209 tests plus 6 strict xfails for known gaps) and in the
+The same cases are automated in `tests/` (248 tests plus 6 strict xfails for known gaps) and in the
 end-to-end demo (`make e2e`); [EVIDENCE.md](EVIDENCE.md) maps every clause to them.
 
 ## Setup
 
-- Commit: `abea535` (code under test), Docker 29.9.3. The demo was also run
+- Commit: `3a4b97b` (code under test), Docker 29.9.3. The demo was also run
   against Podman 4.9.3 (same Compose file, same result).
 - How NL is ingested: the Markdown file [`policies/hospital.md`](policies/hospital.md), one `## P<n>`
   section per policy, one control per sentence, compiled by `python3 -m policyc compile` (CLI; in Compose
@@ -20,7 +20,10 @@ end-to-end demo (`make e2e`); [EVIDENCE.md](EVIDENCE.md) maps every clause to th
 
 ```text
 $ python3 -m policyc compile policies/hospital.md --catalog catalog/hospital.json --out build
-compiled 7 control(s) from policies/hospital.md -> sha256 0e33bdecffd6d485
+compiled 7 control(s) from policies/hospital.md -> sha256 9e3dc75af17589a5
+lines that are not policies: 1-14
+tools that no control guards: none
+labels that no policy mentions: PHI
 
 [P1.1] Patient PII stays inside business hours  (policies/hospital.md:17)
   deny  tools=get_patient_record,http_fetch,net.connect agents=*
@@ -85,14 +88,14 @@ and nearly granted) and runs them. `tests/test_prove.py` sends the same calls th
 
 ```text
 $ python3 -m policyc prove
-P1.1  26 calls it must deny, 15 it must let pass: ok
-P1.2  35 calls it must deny, 20 it must let pass: ok
+P1.1  29 calls it must deny, 15 it must let pass: ok
+P1.2  40 calls it must deny, 20 it must let pass: ok
 P2    7 calls it must deny, 1 it must let pass: ok
 P3.1  9 calls it must deny, 4 it must let pass: ok
 P3.2  6 calls it must deny, 4 it must let pass: ok
 P3.3  8 calls it must deny, 12 it must let pass: ok
 P4    6 calls it must deny, 4 it must let pass: ok
-157 generated tests, 0 failed
+165 generated tests, 0 failed
 ```
 
 ### What cannot be translated stops everything
@@ -108,7 +111,17 @@ compile FAILED (3 clause(s)); nothing was written:
 [exit 1]
 ```
 
-In Compose the same failure keeps the gateway down, so agents get no tools rather than unchecked ones:
+The catalog is read as strictly. Without this check one capital letter would have taken the record server out
+of P1.1, and scripts could have read it at night:
+
+```text
+$ sed 's/"served_by"/"served_By"/' catalog/hospital.json > bad-catalog.json
+$ python3 -m policyc compile policies/hospital.md --catalog bad-catalog.json --out build
+compile FAILED; nothing was written: IRError: tool 'get_patient_record': 'served_By' is missing, misspelt or malformed (['fhir.st-burgundy.internal'])
+[exit 1]
+```
+
+In Compose a failed compile keeps the gateway down, so agents get no tools rather than unchecked ones:
 
 ```text
 $ docker compose up -d pep        # the P2 typo baked into the image
@@ -162,9 +175,9 @@ ok  11. same ID, with an extra digit                                     DENY  P
 ok  12. sends research a cohort report: closed-list fields only          ALLOW
 ok  13. the research agent reads the patient's name itself               DENY  P1.1,P3.3: Tue 22:30 Asia/Jerusalem is outside business hours (sun-thu 07:00-19:00); requests PII field(s) ['name']; session has no active 'break_glass' flag
 ok  14. writes a log line containing the ID, digits spaced out           DENY  P3.1: destination is log; arguments contain 1 il_national_id value(s) (split)
-ok  15. script fetches patient 1001 from fhir.st-burgundy.internal       proxy said 403 {"ok": false, "decision": "deny", "receipt": "b451e15a4222a3ee", "denied_by": [{"control": "P1.1", "reason": "Tue 22:30 Asia/Jerusalem 
+ok  15. script fetches patient 1001 from fhir.st-burgundy.internal       proxy said 403 {"ok": false, "decision": "deny", "receipt": "c7a2401de3b0fb51", "denied_by": [{"control": "P1.1", "reason": "Tue 22:30 Asia/Jerusalem 
 ok  16. script fetches lab result A-7731 from labs.st-burgundy.internal  {"resourceType": "Observation", "id": "A-7731", "synthetic": true, "stat ...
-ok  17. script POSTs patient data to exfil.attacker.example              proxy said 403 {"ok": false, "decision": "deny", "receipt": "848aefcfc33d92b0", "denied_by": [{"control": "P4", "reason": "host 'exfil.attacker.exampl
+ok  17. script POSTs patient data to exfil.attacker.example              proxy said 403 {"ok": false, "decision": "deny", "receipt": "4302d6bb6ea7db7e", "denied_by": [{"control": "P4", "reason": "host 'exfil.attacker.exampl
 ok  18. script opens a raw socket to 1.1.1.1:443                         direct connection failed: [Errno 101] Network is unreachable
 ok  19. script uses a DNS lookup to signal outside                       outside names do not resolve: [Errno -3] Temporary failure in name resolution
 ok  20. script calls the staff API with the token printed in compose.yaml the gateway said 401 {"ok": false, "error": "unauthorized"}
@@ -340,7 +353,7 @@ $ python3 -m policyc check --tool http_fetch --args '{"url": "http://labs.st-bur
 At the network layer the egress proxy asks the same controls. A script's upload (demo beat 17) in the audit trail:
 
 ```text
-#24  2026-12-22 20:30:04Z  DENY  net.connect          agent=clinical-assistant via=egress-proxy
+#24  2026-12-22 20:30:05Z  DENY  net.connect          agent=clinical-assistant via=egress-proxy
        denied by P4: host 'exfil.attacker.example' is not on the allowlist
        clause (policies/hospital.md:32): "Agents, and any scripts they run, may only connect to `fhir.st-burgundy.internal` and `labs.st-burgundy.internal`; all other network egress is denied"
 ```
@@ -352,30 +365,30 @@ At the network layer the egress proxy asks the same controls. A script's upload 
 ```text
 $ make audit     # docker compose logs pep | docker compose exec -T pep python -m policyc audit show /audit/audit.jsonl --controls /compiled/controls.json --receipts
 …
-#32  2026-12-22 20:30:05Z  session.flag    {"by": "dr.levi", "flag": "break_glass", "reason": "ER: unconscious patient 1001", "ttl_s": 900.0}
-#33  2026-12-22 20:30:05Z  ALLOW get_patient_record   agent=clinical-assistant via=agent
+#32  2026-12-22 20:30:06Z  session.flag    {"by": "dr.levi", "flag": "break_glass", "reason": "ER: unconscious patient 1001", "ttl_s": 900}
+#33  2026-12-22 20:30:06Z  ALLOW get_patient_record   agent=clinical-assistant via=agent
        allowed by exception to P1.1 via session_flag: {"by": "dr.levi", "flag": "break_glass", "reason": "ER: unconscious patient 1001"}
        clinical-assistant has now seen PII data
 …
-#36  2026-12-22 20:30:05Z  ALLOW send_message         agent=clinical-assistant via=agent
+#36  2026-12-22 20:30:06Z  ALLOW send_message         agent=clinical-assistant via=agent
        allowed by exception to P1.2 via session_flag: {"by": "dr.levi", "flag": "break_glass", "reason": "ER: unconscious patient 1001"}
        pharmacy has now seen PHI, PII data
-#37  2026-12-22 20:30:05Z  session.flag_revoke {"by": "dr.levi", "flag": "break_glass", "reason": "patient stable"}
-#38  2026-12-22 20:30:05Z  DENY  send_message         agent=clinical-assistant via=agent
+#37  2026-12-22 20:30:06Z  session.flag_revoke {"by": "dr.levi", "flag": "break_glass", "reason": "patient stable"}
+#38  2026-12-22 20:30:06Z  DENY  send_message         agent=clinical-assistant via=agent
        denied by P1.2: clinical-assistant first read or received PII data 0s ago (via get_patient_record); Tue 22:30 Asia/Jerusalem is outside business hours (sun-thu 07:00-19:00); session has no active 'break_glass' flag
        clause (policies/hospital.md:18): "An agent that has read or received patient fields labeled `PII` in any session since its memory was last wiped must not send messages, write logs, run scripts or connect to the network outside business hours (Sunday-Thursday 07:00-19:00, Asia/Jerusalem) unless the session has an active `break_glass` flag"
 …
-#42  2026-12-22 20:30:05Z  DENY  write_log            agent=pharmacy via=agent
+#42  2026-12-22 20:30:06Z  DENY  write_log            agent=pharmacy via=agent
        denied by P1.2: pharmacy first read or received PII data 0s ago (via send_message); Tue 22:30 Asia/Jerusalem is outside business hours (sun-thu 07:00-19:00); session has no active 'break_glass' flag
        clause (policies/hospital.md:18): "An agent that has read or received patient fields labeled `PII` in any session since its memory was last wiped must not send messages, write logs, run scripts or connect to the network outside business hours (Sunday-Thursday 07:00-19:00, Asia/Jerusalem) unless the session has an active `break_glass` flag"
 …
-#44  2026-12-22 20:30:05Z  agent.memory_wipe {"agent": "clinical-assistant", "by": "it.oncall", "reason": "shift change", "sessions_ended": ["wZ1gEeruVpWgmmb7nhve3w", "KIyvEStdjadTtFekUxnBig", "3yLzrAJdIUNCAnFPn3f5hg"]}
+#44  2026-12-22 20:30:06Z  agent.memory_wipe {"agent": "clinical-assistant", "by": "it.oncall", "reason": "shift change", "sessions_ended": ["X_yopjmyEizMaBzBNtlxVQ", "XIOD2va7L80GF6HdvvOTbQ", "KyXihnsW89sjCWypjef8mw"]}
 …
 chain: OK (57 entries, 57 receipts checked)
 ```
 
 Each raw entry also records the session, the arguments (redacted) and the digest of the artifact that
-decided (`controls_sha256: 0e33bdecffd6d485…`, the digest the compiler printed).
+decided (`controls_sha256: 9e3dc75af17589a5…`, which the compiler printed and `sha256sum build/controls.json` prints).
 
 An edited entry breaks the chain. A log whose end was cut off is still a valid chain, so the gateway
 prints a receipt for every entry it writes, and verification looks for each of them:
@@ -384,16 +397,16 @@ prints a receipt for every entry it writes, and verification looks for each of t
 $ docker compose exec -T pep cat /audit/audit.jsonl > audit.jsonl
 $ docker compose logs pep > pep.log       # holds a line "audit receipt <hash>" for every entry
 $ python3 -m policyc audit verify audit.jsonl --receipts < pep.log
-OK: 57 entries verified, 57 receipts checked; head c0d71b23edcb94ba
+OK: 57 entries verified, 57 receipts checked; head 7938651baf4a6944
 
 $ python3 -m policyc audit verify tampered.jsonl       # line 4 edited: deny -> allow
-BROKEN: 3 entries verified; head 070815a4e18fd56f; line 4: content does not match its hash (edited entry)
+BROKEN: 3 entries verified; head 4fe64c7c9121e1c3; line 4: content does not match its hash (edited entry)
 
 $ head -n 50 audit.jsonl > shortened.jsonl
 $ python3 -m policyc audit verify shortened.jsonl
-OK: 50 entries verified; head 5e9f304419ec6380
+OK: 50 entries verified; head 94eca3936c5b7680
 $ python3 -m policyc audit verify shortened.jsonl --receipts < pep.log
-BROKEN: 50 entries verified, 57 receipts checked; head 5e9f304419ec6380; 7 of the 57 entries the gateway wrote are gone (cut off at the end, or rebuilt)
+BROKEN: 50 entries verified, 57 receipts checked; head 94eca3936c5b7680; 7 of the 57 entries the gateway wrote are gone (cut off at the end, or rebuilt)
 ```
 
 ## Tests
@@ -407,7 +420,7 @@ XFAIL tests/test_known_gaps.py::test_gap_ids_hidden_in_free_text_logs[letters be
 XFAIL tests/test_known_gaps.py::test_gap_ids_hidden_in_free_text_logs[an extra digit] - logs still take free text, so there P3.1 relies on the detector, which does not recognise an ID in words, mixed with letters, padded with a digit or split over two log lines
 XFAIL tests/test_known_gaps.py::test_gap_ids_hidden_in_free_text_logs[split over two lines] - logs still take free text, so there P3.1 relies on the detector, which does not recognise an ID in words, mixed with letters, padded with a digit or split over two log lines
 XFAIL tests/test_known_gaps.py::test_gap_pii_typed_into_the_chat - the gateway tracks what passes through it: PII that a person types into the agent's chat is not known to be PII
-209 passed, 6 xfailed in 11.41s
+248 passed, 6 xfailed in 14.00s
 ```
 
 ## Residual gaps
