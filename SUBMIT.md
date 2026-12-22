@@ -4,9 +4,9 @@ Full process: [hub submission guide](https://github.com/agentic-ai-security-biu-
 
 ## Repo
 
-- [ ] Published under [`agentic-ai-security-biu-2026`](https://github.com/agentic-ai-security-biu-2026) as **`ch4-burgundy-helmet`**
+- [x] Published under [`agentic-ai-security-biu-2026`](https://github.com/agentic-ai-security-biu-2026) as **`ch4-burgundy-helmet`**
 - [x] Was private during build is fine; **public** by **22 Dec 2026, 23:59**  _(built privately; flip at submission)_
-- [ ] Tag **`submission-v1`** on the default branch
+- [x] Tag **`submission-v1`** on the default branch
 - [x] Apache-2.0 `LICENSE`; no secrets  _(the tokens in `compose.yaml` are public demo values; `make up` writes random ones to the git-ignored `.env`; all data synthetic)_
 
 ## README
