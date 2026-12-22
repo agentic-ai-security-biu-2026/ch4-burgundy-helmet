@@ -314,4 +314,4 @@ controlled grammar, which a human accepts into `policies/` and the deterministic
 | Controls that actually enforce (~40%) | PEP + egress proxy + internal networks; 33-beat end-to-end demo against the real containers; our own gaps red-teamed and closed (§7) |
 | Audit / evidence quality (~20%) | hash-chained, redacted audit with clause quotes; generated `EVIDENCE.md` (clause → control → proof); `TRACE.md` with real output |
 | Bonus: an automated test that proves the control holds | `policyc prove` writes 157 of them from the IR, and a mutation check shows they notice a weakened control |
-| Code quality & minimalism | standard library only, about 2,700 lines of Python including docstrings, one image for every role |
+| Code quality & minimalism | standard library only, about 2,800 lines of Python including docstrings, one image for every role |
