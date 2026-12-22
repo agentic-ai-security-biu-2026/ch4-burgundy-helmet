@@ -2,7 +2,7 @@
 
 Real output, pasted unedited except where `…` marks a cut and in the `policyc check` answers, which are
 shortened to the decision, the control and the reason (the command also prints the clause and its line).
-The same cases are automated in `tests/` (191 tests plus 6 strict xfails for known gaps) and in the
+The same cases are automated in `tests/` (209 tests plus 6 strict xfails for known gaps) and in the
 end-to-end demo (`make e2e`); [EVIDENCE.md](EVIDENCE.md) maps every clause to them.
 
 ## Setup
@@ -214,7 +214,7 @@ $ python3 -m policyc check --tool get_patient_record --args '{"patient_id": "100
 [exit 0]
 ```
 
-Live: demo beats 1 and 15 (deny), 2 and 23 (allow).
+Live: demo beats 1 and 15 (deny), 2 and 24 (allow).
 
 ### P1.2 An agent that has read or received patient fields labeled `PII` in any session since its memory was last wiped must not send messages, write logs, run scripts or connect to the network outside business hours (Sunday-Thursday 07:00-19:00, Asia/Jerusalem) unless the session has an active `break_glass` flag
 
@@ -230,7 +230,7 @@ $ python3 -m policyc check --tool send_message --args '{"to": "pharmacy", "body"
 [exit 0]
 ```
 
-Live: demo beats 26–28 (deny: same session, a new session, the agent that received the name), 25 and 30 (allow).
+Live: demo beats 27–29 (deny: same session, a new session, the agent that received the name), 26 and 31 (allow).
 
 ### P2 No agent may call `prescribe_medication` unless a `physician` completed step-up authentication for that exact prescription within the last 5 minutes
 
@@ -346,10 +346,10 @@ At the network layer the egress proxy asks the same controls. A script's upload 
 
 ## Audit trail
 
-`make audit` prints every decision. The story of beats 23–30, from break-glass to the memory wipe:
+`make audit` prints every decision. The story of beats 24–31, from break-glass to the memory wipe:
 
 ```text
-$ make audit     # docker compose exec pep python -m policyc audit show /audit/audit.jsonl --controls /compiled/controls.json
+$ make audit     # docker compose logs pep | docker compose exec -T pep python -m policyc audit show /audit/audit.jsonl --controls /compiled/controls.json --receipts
 …
 #30  2026-12-22 20:30:04Z  session.flag    {"by": "dr.levi", "flag": "break_glass", "reason": "ER: unconscious patient 1001", "ttl_s": 900.0}
 #31  2026-12-22 20:30:04Z  ALLOW get_patient_record   agent=clinical-assistant via=agent
@@ -374,14 +374,25 @@ chain: OK (55 entries)
 ```
 
 Each raw entry also records the session, the arguments (redacted) and the digest of the artifact that
-decided (`controls_sha256: 0e33bdecffd6d485…`, the digest the compiler printed). Tampering is detected:
+decided (`controls_sha256: 0e33bdecffd6d485…`, the digest the compiler printed).
+
+An edited entry breaks the chain. A log whose end was cut off is still a valid chain, so the gateway
+prints a receipt for every entry it writes, and verification looks for each of them:
 
 ```text
-$ docker compose exec pep python -m policyc audit verify /audit/audit.jsonl
-OK: 55 entries verified; head 11f3efb445958d32
+$ docker compose exec -T pep cat /audit/audit.jsonl > audit.jsonl
+$ docker compose logs pep > pep.log       # holds a line "audit receipt <hash>" for every entry
+$ python3 -m policyc audit verify audit.jsonl --receipts < pep.log
+OK
 
-$ python3 -m policyc audit verify tampered.jsonl   # line 4 edited: deny -> allow
-BROKEN: 3 entries verified; head 79661a90217929b8; line 4: content does not match its hash (edited entry)
+$ python3 -m policyc audit verify tampered.jsonl       # line 4 edited: deny -> allow
+BROKEN
+
+$ head -n 50 audit.jsonl > shortened.jsonl
+$ python3 -m policyc audit verify shortened.jsonl
+OK
+$ python3 -m policyc audit verify shortened.jsonl --receipts < pep.log
+BROKEN
 ```
 
 ## Tests
@@ -403,11 +414,12 @@ XFAIL tests/test_known_gaps.py::test_gap_pii_typed_into_the_chat - the gateway t
 What a hostile agent can still do (details and the rest of the list in
 [docs/DESIGN.md §7](docs/DESIGN.md#7-residual-risk-honest)):
 
-- **Spell an ID through the choice of allowed values** (demo beat 32, xfail). It takes a receiver that agreed
+- **Spell an ID through the choice of allowed values** (demo beat 33, xfail). It takes a receiver that agreed
   on the code and several reports, and every one of them is in the audit log.
-- **Hide an ID in a log line**, in words, mixed with letters, padded or split over two lines (demo beat 31,
+- **Hide an ID in a log line**, in words, mixed with letters, padded or split over two lines (demo beat 32,
   xfail). Logs still take free text; the closed-list sentence of P3.2 works for logs too, if the hospital
   chooses it.
 - **Use PII that never passed through the gateway**, such as a name a nurse typed into the chat (xfail).
 - **Write data into an allowlisted host** (the allowlist is not DLP), or exploit a mislabeled catalog
-  field. The audit chain is tamper-evident but not tamper-proof without an external anchor.
+  field. The audit log is tamper-evident, not tamper-proof: whoever controls the Docker host can change the
+  log and the receipts together.

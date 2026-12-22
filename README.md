@@ -14,6 +14,9 @@
 
 **Demo:** [slides (PDF)](docs/demo-slides.pdf)
 
+**How to run:** `make demo`, with Docker or Podman Compose; details under [Run it](#run-it). The
+organizers' guide is [GUIDE.md](GUIDE.md).
+
 ---
 
 A hospital's privacy office writes AI-agent rules in English. `policyc` compiles them, offline and
@@ -42,7 +45,7 @@ Four policies, seven sentences. Each sentence compiles to one control.
 | P3.3 | The `research` agent must not read patient fields labeled `PII`. | PEP + egress proxy |
 | P4 | Agents, and any scripts they run, may only connect to `fhir.st-burgundy.internal` and `labs.st-burgundy.internal`; all other network egress is denied. | PEP + egress proxy + network topology |
 
-A tool, an argument or a message recipient that the catalog does not describe is denied by default.
+An agent, a tool, an argument or a message recipient that the catalog does not describe is denied by default.
 
 ## Run it
 
@@ -67,7 +70,7 @@ python3 -m policyc prove      # 157 tests generated from the IR: every condition
 **2. Test** (allow and deny for every control through the live gateway, the proxy, the audit chain):
 
 ```bash
-pip install pytest && python3 -m pytest      # 191 passed, 6 xfailed (the xfails are documented gaps)
+pip install pytest && python3 -m pytest      # 209 passed, 6 xfailed (the xfails are documented gaps)
 ```
 
 **3. Run the harness and the attack demo:**
@@ -75,14 +78,14 @@ pip install pytest && python3 -m pytest      # 191 passed, 6 xfailed (the xfails
 ```bash
 make baseline    # the attack straight at the lab tool gateway, no policyc: everything dangerous executes
 make demo        # compose up (compiler, pep, egress, sandbox, lab stub, fhir, labs) + the same attack, enforced
-make audit       # every decision, each denial traced to its English clause
+make audit       # every decision, each denial traced to its clause; checks that no entry was changed or cut off
 make evidence    # regenerate EVIDENCE.md from the tests and a demo run
 make down
 ```
 
 `make e2e` runs all of these in order. With Podman add `COMPOSE="podman compose"` to each command. The
-demo pins the gateway clock to Tuesday 22:30 in Israel so P1 is reproducible; start with
-`POLICYC_NOW= make up` for the real clock.
+first run writes random tokens to `.env`. The demo pins the gateway clock to Tuesday 22:30 in Israel so
+P1 is reproducible; start with `POLICYC_NOW= make up` for the real clock.
 
 **4. Ask for one decision offline:**
 
@@ -109,11 +112,11 @@ policies/*.md + catalog/*.json ─> policyc compile ─> build/controls.json ─
 | `policyc/pdp.py` | decision engine: guarded denies, default deny, trusted session facts |
 | `policyc/pep.py` | HTTP gateway: agent, proxy and staff endpoints, forwarding, auditing, what each agent has seen |
 | `policyc/egress.py` / `sandbox.py` | egress proxy and script runner (one script at a time, wiped in between) |
-| `policyc/audit.py` / `detectors.py` | hash-chained redacted audit log; national ID and card detectors (plain, split, encoded) |
+| `policyc/audit.py` / `detectors.py` | hash-chained redacted audit log with receipts; national ID and card detectors (plain, split, encoded) |
 | `policyc/explain.py` / `prove.py` / `evidence.py` | IR → plain English; IR → generated tests; the evidence matrix |
 | `catalog/` | tool, field-label, closed-list, agent and role vocabulary (hospital; bank for the organizers' samples) |
 | `build/` | committed compiler output (a test checks it is current) |
-| `demo/run_demo.py` | the 32-beat attack and ER story, doubling as the end-to-end test |
+| `demo/run_demo.py` | the 33-beat attack and ER story, doubling as the end-to-end test |
 
 The same compiler also compiles the organizers' banking samples in `policies/sample.md` (A, B, C, D, F)
 and rejects the ones it cannot express (E, G, H) instead of approximating them.
@@ -121,8 +124,6 @@ and rejects the ones it cannot express (E, G, H) instead of approximating them.
 Optional lab services: `docker compose --profile openshell up` starts the lab's OpenShell gateway
 from `../lab` (not needed for the policy path). LLM assistance is not used anywhere; see
 [docs/DESIGN.md](docs/DESIGN.md#8-why-no-llm-in-the-compile-path).
-
-The organizers' challenge guide is kept in [GUIDE.md](GUIDE.md).
 
 ## License
 

@@ -86,7 +86,7 @@ def _luhn_valid(digits: str) -> bool:
     return total % 10 == 0
 
 
-_IL_ID = re.compile(r"(?<![\d-])(\d{8})-?(\d)(?![\d-])")
+_IL_ID = re.compile(r"(?<!\d)(\d{8})-?(\d)(?!\d)")
 _PAN = re.compile(r"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)")
 _RUN = re.compile(r"\d+")
 _SEP = re.compile(r"[\s\-./_,:;|\\+()]{1,3}")
@@ -357,7 +357,7 @@ def _dedupe(hits: list[Hit]) -> tuple[Hit, ...]:
     return tuple(out)
 
 
-@lru_cache(maxsize=256)
+@lru_cache(maxsize=1024)
 def _find_cached(text: str) -> tuple[Hit, ...]:
     return _find_top(text)
 

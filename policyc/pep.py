@@ -19,25 +19,34 @@ The PEP also keeps the state the policies need: single-use grants are marked
 used, and what each agent has seen (P1.2) is remembered across its sessions
 and rebuilt from the audit log after a restart. Scripts run one at a time, so
 every connection out of the sandbox belongs to the session whose script is
-running; a script cannot claim another session, or none.
+running; a script cannot claim another session, or none. It shares a network
+with the PEP, so it can call the endpoints above, but it gets 401 even with the
+right token: requests from the sandbox's address are never authorized.
 """
 from __future__ import annotations
 
+import contextlib
 import hmac
 import json
 import re
 import secrets
+import socket
 import threading
 import time
 import urllib.error
 import urllib.request
+from collections import defaultdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
 
-from .audit import AuditLog, entries
+from .audit import RECEIPT, AuditLog, entries
+from .detectors import redact
 from .pdp import Decision, Session, args_digest, decide, exposes
 
-MAX_BODY = 1 << 20
+MAX_BODY = 1 << 16
+MAX_NAME = 64  # session ids and tool names are shorter
 MAX_NESTING = 64
+MAX_VALUES = 256
 _DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # never use ambient proxies
 
 
@@ -52,10 +61,12 @@ class Gateway:
         self.tokens = {"agent": agent_token, "admin": admin_token, "proxy": proxy_token}
         self.upstream, self.upstream_token = upstream.rstrip("/"), upstream_token
         self.sandbox, self.sandbox_token = sandbox.rstrip("/"), sandbox_token
+        self.script_host, self.script_addresses = urlsplit(sandbox).hostname, []
         self.clock, self.clock_label = clock, clock_label
         self.sessions: dict[str, Session] = {}
         self.seen: dict[str, dict[str, dict]] = {}  # agent -> data label -> when and how it was first seen
         self.lock = threading.Lock()
+        self.scanning = defaultdict(threading.Lock)  # session -> its long messages are scanned one at a time
         self.script_lock = threading.Lock()  # one script at a time ...
         self.running: str | None = None      # ... so this session owns every connection out of the sandbox
         for e in entries(audit.path) if audit.path.exists() else []:
@@ -130,9 +141,18 @@ class Gateway:
             for label in labels:
                 self.seen.setdefault(agent, {}).setdefault(label, {"at": at, "via": via})
 
+    def from_script(self, address: str) -> bool:
+        """Scripts share the sandbox's address. No token makes one of them staff, an agent or the proxy."""
+        if self.script_host:
+            with contextlib.suppress(OSError):  # no answer: the last known addresses still count
+                self.script_addresses = socket.gethostbyname_ex(self.script_host)[2]
+        return address in self.script_addresses
+
     # ---- data plane
     def evaluate(self, sid: str | None, tool: str, args: object, *, via_proxy: bool) -> tuple[Decision, dict]:
         spec = self.artifact["tools"].get(tool, {})
+        with self.scanning[sid if sid in self.sessions else None]:  # so that an agent's flood slows only the agent
+            redact(args)  # fills the detectors' cache: nothing long is scanned while the lock is held
         with self.lock:
             session = self.sessions.get(sid) if sid else None
             exposed: dict[str, list[str]] = {}
@@ -158,7 +178,8 @@ class Gateway:
                 "exceptions": d.exceptions, **({"exposes": exposed} if exposed else {}),
                 "controls_sha256": self.sha, "clock": self.clock_label,
             })
-        body = {"ok": d.allow, "decision": "allow" if d.allow else "deny", "audit_seq": entry["seq"]}
+        # not the entry's number: that would tell one agent how many calls another has made, which is a channel
+        body = {"ok": d.allow, "decision": "allow" if d.allow else "deny", "receipt": entry["hash"][:RECEIPT]}
         if d.denials:
             body["denied_by"] = d.denials
         if d.exceptions:
@@ -205,15 +226,16 @@ _REQUIRED = {"step-up": ("role", "user"), "flags": ("flag", "by"), "approvals": 
 
 
 def _loggable(obj: object) -> bool:
-    """Whether the audit log can hold a request body: valid Unicode, and not nested out of reach."""
+    """Whether the audit log can hold a request body: valid Unicode, real numbers, not too deep or too many values."""
     try:
-        json.dumps(obj, ensure_ascii=False).encode()
-    except (UnicodeEncodeError, RecursionError):
+        json.dumps(obj, ensure_ascii=False, allow_nan=False).encode()
+    except (ValueError, RecursionError):
         return False
-    level = [obj]
+    level, values = [obj], 0
     for _ in range(MAX_NESTING):
         level = [v for x in level for v in (x.values() if isinstance(x, dict) else x if isinstance(x, list) else ())]
-    return not level
+        values += len(level)
+    return not level and values <= MAX_VALUES
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -233,11 +255,19 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _authorized(self, role: str) -> bool:
         presented = self.headers.get("Authorization", "")
-        if hmac.compare_digest(presented.encode(), f"Bearer {self.gw.tokens[role]}".encode()):
+        if not hmac.compare_digest(presented.encode(), f"Bearer {self.gw.tokens[role]}".encode()):
+            reason = f"not the {role} token"
+        elif self.gw.from_script(self.client_address[0]):
+            reason = f"a script sent the {role} token"
+        else:
             return True
-        self.gw.audit.append({"event": "auth.reject", "path": self.path, "needed": role})
+        self.gw.audit.append({"event": "auth.reject", "path": self.path[:200], "reason": reason})
         self._send(401, {"ok": False, "error": "unauthorized"})
         return False
+
+    def _reject(self, code: int, error: str) -> None:
+        self.gw.audit.append({"event": "request.reject", "path": self.path[:200], "reason": error})
+        self._send(code, {"ok": False, "error": error})
 
     def do_GET(self) -> None:  # noqa: N802
         if self.path == "/healthz":
@@ -250,16 +280,17 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             n = int(self.headers.get("Content-Length") or 0)
             if not 0 <= n <= MAX_BODY:
-                return self._send(413, {"error": "body too large"})
+                return self._reject(413, "body too large")
             body = json.loads(self.rfile.read(n) or b"{}")
         except (ValueError, RecursionError):
-            return self._send(400, {"error": "bad_json"})
+            return self._reject(400, "bad_json")
         if not isinstance(body, dict) or not _loggable(body):
-            return self._send(400, {"error": "bad_json"})
+            return self._reject(400, "bad_json")
         gw = self.gw
         if self.path == "/tools/call":
             if self._authorized("agent"):
-                self._send(*gw.call_tool(str(body.get("session", "")), str(body.get("tool", "")), body.get("args", {})))
+                sid, tool = (str(body.get(name, ""))[:MAX_NAME] for name in ("session", "tool"))
+                self._send(*gw.call_tool(sid, tool, body.get("args", {})))
         elif self.path == "/pdp/decide":
             if self._authorized("proxy"):
                 d, out = gw.evaluate(gw.running, str(body.get("tool", "")), body.get("args", {}), via_proxy=True)
@@ -314,6 +345,9 @@ class _Handler(BaseHTTPRequestHandler):
         self._send(200, {"ok": True})
 
 
+class _Server(ThreadingHTTPServer):
+    request_queue_size = 128  # the default of 5 drops staff's connections when an agent opens many
+
+
 def serve(gw: Gateway, host: str = "0.0.0.0", port: int = 8091) -> ThreadingHTTPServer:
-    handler = type("Handler", (_Handler,), {"gw": gw})
-    return ThreadingHTTPServer((host, port), handler)
+    return _Server((host, port), type("Handler", (_Handler,), {"gw": gw}))

@@ -2,11 +2,11 @@
 
 Semantics (see policyc/ir.py): a control denies when its tool and agent match,
 every `when` condition holds and no `unless` exception holds. Denies override
-everything. Tools, arguments and message recipients that the catalog does not
-describe are denied by default, and so are URLs that another parser could read
-differently. Session facts (step-ups, flags, approvals, what
-the agent has seen) come only from the trusted control plane and the PEP
-itself, never from the agent's request.
+everything. Agents, tools, arguments and message recipients that the catalog
+does not describe are denied by default, and so are URLs that another parser
+could read differently. Session facts (step-ups, flags, approvals, what the
+agent has seen) come only from the trusted control plane and the PEP itself,
+never from the agent's request.
 """
 from __future__ import annotations
 
@@ -70,7 +70,7 @@ def _requested_fields(spec: dict, args: dict) -> tuple[list[str], str]:
     if not (isinstance(requested, list) and requested and all(isinstance(f, str) for f in requested)):
         return list(known), " (no explicit field list, so all fields count)"
     if unknown := sorted(set(requested) - set(known)):
-        return list(known), f" (unknown field name(s) {unknown}, so all fields count)"
+        return list(known), f" (unknown field name(s) {str(unknown)[:200]}, so all fields count)"
     return requested, ""
 
 
@@ -82,7 +82,7 @@ def _recipients(spec: dict, args: dict) -> list:
 def _undeclared(artifact: dict, tool: str, spec: dict, args: dict) -> str | None:
     """Why the call goes beyond the catalog: no policy can reason about an argument, recipient or address it lacks."""
     if extra := sorted(set(args) - set(spec["args"])):
-        return f"argument(s) {extra} of {tool!r} are not in the compiled catalog (deny by default)"
+        return f"argument(s) {str(extra)[:200]} of {tool!r} are not in the compiled catalog (deny by default)"
     if spec.get("recipient_arg"):
         to = _recipients(spec, args)
         if not to or any(r not in artifact["agents"] or to.count(r) > 1 for r in to):
@@ -226,6 +226,8 @@ def decide(artifact: dict, tool: str, args: object, session: Session, now: float
     spec = artifact["tools"].get(tool)
     if spec is None:
         return _deny("DEFAULT", f"tool {tool!r} is not in the compiled catalog (deny by default)")
+    if session.agent not in artifact["agents"]:
+        return _deny("DEFAULT", f"agent {session.agent!r} is not in the compiled catalog (deny by default)")
     if not isinstance(args, dict):
         return _deny("DEFAULT", "args must be a JSON object")
     if problem := _undeclared(artifact, tool, spec, args):

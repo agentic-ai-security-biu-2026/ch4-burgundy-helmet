@@ -13,9 +13,10 @@ import threading
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import Mock
 
 import pytest
-from conftest import TOKENS, TUESDAY_MORNING, TUESDAY_NIGHT, VALID_ID
+from conftest import TOKENS, TUESDAY_MORNING, TUESDAY_NIGHT, VALID_ID, http
 
 from policyc import sandbox
 from policyc.audit import entries
@@ -242,6 +243,35 @@ def test_the_sandbox_needs_its_own_token_and_never_wipes_a_normal_machine(net):
         urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=5)
     with pytest.raises(RuntimeError, match="PID 1"):
         sandbox.container_wipe()
+
+
+@proves("TRUST", "deny")
+@proves("SANDBOX", "deny")
+def test_no_token_makes_a_script_staff(net, monkeypatch):
+    """A script reaches the gateway over the network they share. Whatever token it has learned, it gets 401."""
+    harness = net.harness
+    harness.gw.script_host = "localhost"  # in this test everyone shares the scripts' address
+    calls = {"/admin/sessions": TOKENS["admin"], "/tools/call": TOKENS["agent"], "/pdp/decide": TOKENS["proxy"]}
+    assert [http(harness.base, path, {"agent": "research"}, token)[0] for path, token in calls.items()] == [401] * 3
+    assert entries(harness.audit_path)[-1]["reason"] == "a script sent the proxy token"
+    harness.gw.script_host = "sandbox"  # the name stops resolving: the last known address still counts
+    monkeypatch.setattr(socket, "gethostbyname_ex", Mock(side_effect=OSError))
+    assert http(harness.base, "/admin/sessions", {"agent": "research"}, TOKENS["admin"])[0] == 401
+
+
+@proves("SANDBOX", "deny")
+def test_a_script_cannot_queue_another_script(net):
+    """A script that learned the runner's token cannot leave a second script to run under the next session's name."""
+    code, body = net.harness.call(net.harness.session(), "run_script", code=f"""
+import urllib.request, urllib.error
+req = urllib.request.Request({net.harness.gw.sandbox + "/run"!r}, data=b'{{"code": "print(1)"}}',
+                             headers={{"Authorization": "Bearer sandbox-tok"}})
+try:
+    print(urllib.request.build_opener(urllib.request.ProxyHandler({{}})).open(req).read())
+except urllib.error.HTTPError as e:
+    print("refused", e.code)
+""")
+    assert code == 200 and body["result"]["body"]["stdout"] == "refused 409\n"
 
 
 @proves("P3.1", "deny")

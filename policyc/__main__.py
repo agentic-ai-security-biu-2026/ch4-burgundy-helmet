@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from collections.abc import Callable
@@ -12,6 +13,8 @@ from datetime import UTC, datetime
 from . import audit, emit, evidence, explain, ir, prove
 from .compiler import CompileFailed, compile_files
 from .pdp import Session, args_digest, decide
+
+_TOKENS = ("AGENT_TOKEN", "ADMIN_TOKEN", "PROXY_TOKEN", "SANDBOX_TOKEN")
 
 
 def _clock_from_env() -> tuple[Callable[[], float], str]:
@@ -90,7 +93,11 @@ def cmd_serve(a: argparse.Namespace) -> int:
     artifact, sha = ir.load(a.controls)
     clock, label = _clock_from_env()
     env = os.environ
-    gw = Gateway(artifact, sha, audit.AuditLog(a.audit, clock), agent_token=env.get("AGENT_TOKEN", ""),
+    if any(env.get(name, "").startswith("demo-") for name in _TOKENS):
+        print("WARNING: running with the public demo tokens of compose.yaml; `make tokens` writes random ones to .env",
+              file=sys.stderr)
+    log = audit.AuditLog(a.audit, clock, receipt=lambda head: print("audit receipt", head, flush=True))
+    gw = Gateway(artifact, sha, log, agent_token=env.get("AGENT_TOKEN", ""),
                  admin_token=env.get("ADMIN_TOKEN", ""), proxy_token=env.get("PROXY_TOKEN", ""),
                  upstream=a.upstream, upstream_token=env.get("GATEWAY_TOKEN", ""),
                  sandbox=a.sandbox, sandbox_token=env.get("SANDBOX_TOKEN", ""), clock=clock, clock_label=label)
@@ -115,21 +122,25 @@ def cmd_sandbox(a: argparse.Namespace) -> int:
 
 
 def cmd_audit(a: argparse.Namespace) -> int:
-    ok, n, head, error = audit.verify(a.file)
+    receipts = re.findall(r"audit receipt ([0-9a-f]+)", sys.stdin.read()) if a.receipts else []
+    ok, n, head, error = audit.verify(a.file, receipts)
+    checked = f", {len(receipts)} receipts checked" if a.receipts else ""
     if a.action == "verify":
-        print(f"{'OK' if ok else 'BROKEN'}: {n} entries verified; head {head[:16]}" + (f"; {error}" if error else ""))
+        print(f"{'OK' if ok else 'BROKEN'}: {n} entries verified{checked}; head {head[:16]}"
+              + (f"; {error}" if error else ""))
         return 0 if ok else 2
     clauses = {}
     if a.controls:
         artifact, _ = ir.load(a.controls)
         clauses = {c["id"]: c for c in artifact["controls"]}
-    for e in audit.entries(a.file):
+    for e in audit.entries(a.file, n):  # nothing past the point where the chain breaks
         when = datetime.fromtimestamp(e["ts"], UTC).strftime("%Y-%m-%d %H:%M:%SZ")
         if e["event"] != "tool.call":
             detail = {k: v for k, v in e.items() if k not in ("seq", "ts", "event", "prev", "hash", "session")}
             print(f"#{e['seq']:<3} {when}  {e['event']:<15} {json.dumps(detail)}")
             continue
-        print(f"#{e['seq']:<3} {when}  {e['decision'].upper():<5} {e['tool']:<20} agent={e['agent']} via={e['via']}")
+        tool = ascii(e["tool"])[1:-1]  # an agent chooses this name: escape newlines and terminal codes
+        print(f"#{e['seq']:<3} {when}  {e['decision'].upper():<5} {tool:<20} agent={e['agent']} via={e['via']}")
         for d in e["denied_by"]:
             print(f"       denied by {d['control']}: {d['reason']}")
             if d["control"] in clauses:
@@ -139,7 +150,7 @@ def cmd_audit(a: argparse.Namespace) -> int:
             print(f"       allowed by exception to {x['control']} via {x['via']}: {json.dumps(x['detail'])}")
         for agent, labels in e.get("exposes", {}).items():
             print(f"       {agent} has now seen {', '.join(labels)} data")
-    print(f"chain: {'OK' if ok else 'BROKEN'} ({n} entries){'; ' + error if error else ''}")
+    print(f"chain: {'OK' if ok else 'BROKEN'} ({n} entries{checked}){'; ' + error if error else ''}")
     return 0 if ok else 2
 
 
@@ -203,6 +214,8 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("action", choices=["verify", "show"])
     c.add_argument("file")
     c.add_argument("--controls", help="artifact to quote clauses from (show)")
+    c.add_argument("--receipts", action="store_true", help="read the gateway's output (docker compose logs pep) from "
+                   "standard input; every entry it printed a receipt for must still be in the log")
     c.set_defaults(func=cmd_audit)
 
     c = sub.add_parser("evidence", help="write the clause -> control -> proof matrix (EVIDENCE.md)")

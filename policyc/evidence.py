@@ -23,22 +23,23 @@ KINDS = ("translation", "deny", "allow")
 
 # Guarantees that come from the design rather than from one clause.
 BUILT_IN = {
-    "DEFAULT": "A tool, argument or message recipient that is not in the compiled catalog is denied, and so is a URL "
-               "that another parser could read differently.",
+    "DEFAULT": "An agent, tool, argument or message recipient that is not in the compiled catalog is denied, and so "
+               "is a URL that another parser could read differently.",
     "SESSION": "A call without a live session (unknown, forged or ended) is denied.",
     "TRUST": "Only the control plane (admin token) can create sessions or record step-ups, flags, approvals and "
-             "memory wipes; the agent, admin and proxy tokens are separate and checked on every request.",
+             "memory wipes; the agent, admin and proxy tokens are separate, checked on every request, and refused "
+             "when a script sends them.",
     "FAIL-CLOSED": "A clause the compiler cannot translate exactly fails the whole build, and no part of the "
                    "document is skipped silently; nothing is written and no enforcer starts.",
     "EGRESS": "Scripts reach the network only through the egress proxy, which asks the PEP; if the PEP is "
               "unreachable the proxy refuses.",
     "SANDBOX": "Scripts run one at a time. Every connection is charged to the session whose script is running, "
-               "whatever the script claims, and nothing a script leaves behind reaches the next one (the wipe is "
-               "proven by the end-to-end demo).",
+               "whatever the script claims; a script cannot start another one, and nothing it leaves behind reaches "
+               "the next one (the wipe is proven by the end-to-end demo).",
     "TOPOLOGY": "The agent's network reaches only the PEP and the sandbox's only the PEP and the proxy (Docker "
                 "internal networks); proven by the end-to-end demo, not by unit tests.",
-    "AUDIT": "Every decision is written to a hash-chained log before anything is forwarded; edits, drops and "
-             "reorders are detected, identifiers are redacted, and each denial quotes its English clause.",
+    "AUDIT": "Every decision is written to a hash-chained log before anything is forwarded; edits, drops, reorders "
+             "and a cut-off end are detected, identifiers are redacted, and each denial quotes its English clause.",
 }
 
 

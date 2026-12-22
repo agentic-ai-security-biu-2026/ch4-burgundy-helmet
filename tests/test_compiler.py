@@ -222,6 +222,10 @@ def test_a_catalog_without_a_record_server_keeps_p1_on_the_read_tool():
      "cannot read business-hours window"),
     ("Agents must not read patient fields labeled `PII` outside business hours "
      "(Sunday-Thursday 07:00-19:00, Mars/Olympus)", "unknown time zone"),
+    ("Agents must not read patient fields labeled `PII` outside business hours (Monday-Friday)",
+     "cannot read business-hours window"),
+    ("Agents must not read patient fields labeled `PII` outside business hours "
+     "(Sunday-Thursday 07:00-29:00, Asia/Jerusalem)", "cannot read business-hours window"),
     ("Patient blood types must never appear in logs", "no detector"),
     ("Masked national ID numbers must never appear in logs", "no detector"),
     ("Messages without national ID numbers must never appear in logs", "no detector"),

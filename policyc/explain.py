@@ -95,7 +95,7 @@ def sentence(c: dict) -> str:
 def explain(artifact: dict) -> str:
     out = [f"{len(artifact['controls'])} control(s) compiled from {artifact['source']['file']} "
            f"(controls sha256 {ir.digest(artifact)[:16]}). What is not denied below is allowed if the "
-           f"catalog describes it; any other tool, argument or recipient is denied.\n"]
+           f"catalog describes it; any other agent, tool, argument or recipient is denied.\n"]
     for c in artifact["controls"]:
         out.append(f"{c['id']}  {c['title']}  ({c['source']['file']}:{c['source']['line']})")
         out.append(f"  policy : {c['text']}.")

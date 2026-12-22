@@ -8,7 +8,8 @@ no route out, so ignoring the proxy settings gets a script nothing.
 Scripts run one at a time, and nothing a script leaves behind reaches the next
 one, which may belong to another session or agent: `container_wipe` kills every
 leftover process and empties every place a script can write to. Only the PEP
-holds the token to call this service.
+holds the token to call this service, and while a script runs nobody can start
+another: a script that learned the token could otherwise queue one.
 """
 from __future__ import annotations
 
@@ -78,22 +79,28 @@ def serve(token: str, proxy: str, host: str = "0.0.0.0", port: int = 8092,
         def log_message(self, *args) -> None:
             return
 
-        def do_POST(self) -> None:  # noqa: N802
-            ok = hmac.compare_digest(self.headers.get("Authorization", "").encode(), f"Bearer {token}".encode())
-            if self.path != "/run" or not ok:
-                code, out = (404, {"error": "not_found"}) if ok else (401, {"error": "unauthorized"})
-            else:
+        def _run(self) -> tuple[int, dict]:
+            if not hmac.compare_digest(self.headers.get("Authorization", "").encode(), f"Bearer {token}".encode()):
+                return 401, {"error": "unauthorized"}
+            if self.path != "/run":
+                return 404, {"error": "not_found"}
+            try:
+                script = str(json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))["code"])
+            except (ValueError, KeyError, TypeError):
+                return 400, {"error": "expected JSON {\"code\": ...}"}
+            if not one_at_a_time.acquire(blocking=False):  # the PEP sends one at a time, so a script is calling
+                return 409, {"error": "a script is running"}
+            try:
+                return 200, run_code(script, proxy)
+            finally:
                 try:
-                    script = str(json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))["code"])
-                except (ValueError, KeyError, TypeError):
-                    code, out = 400, {"error": "expected JSON {\"code\": ...}"}
-                else:
-                    with one_at_a_time:
-                        code, out = 200, run_code(script, proxy)
-                        try:
-                            wipe()
-                        except BaseException:
-                            os._exit(1)  # never reuse a container we could not clean; Compose starts a fresh one
+                    wipe()
+                except BaseException:
+                    os._exit(1)  # never reuse a container we could not clean; Compose starts a fresh one
+                one_at_a_time.release()
+
+        def do_POST(self) -> None:  # noqa: N802
+            code, out = self._run()
             raw = json.dumps(out).encode()
             self.send_response(code)
             self.send_header("Content-Type", "application/json")

@@ -7,7 +7,7 @@ Full process: [hub submission guide](https://github.com/agentic-ai-security-biu-
 - [ ] Published under [`agentic-ai-security-biu-2026`](https://github.com/agentic-ai-security-biu-2026) as **`ch4-burgundy-helmet`**
 - [x] Was private during build is fine; **public** by **22 Dec 2026, 23:59**  _(built privately; flip at submission)_
 - [ ] Tag **`submission-v1`** on the default branch
-- [x] Apache-2.0 `LICENSE`; no secrets  _(only demo tokens with obvious names; all data synthetic)_
+- [x] Apache-2.0 `LICENSE`; no secrets  _(the tokens in `compose.yaml` are public demo values; `make up` writes random ones to the git-ignored `.env`; all data synthetic)_
 
 ## README
 
@@ -21,4 +21,4 @@ Full process: [hub submission guide](https://github.com/agentic-ai-security-biu-
 - [x] ≥2 NL policies → structured controls → enforced on harness  _(4 policies, 7 controls: `policies/hospital.md` → `build/controls.json` → PEP + egress proxy)_
 - [x] `SCENARIO.md` completed
 - [x] Tests or `TRACE.md` with allow + deny evidence  _(all three: `tests/`, `TRACE.md`, and the generated matrix `EVIDENCE.md`)_
-- [x] Demo: one blocked dangerous call + one honest residual gap  _(`make demo`: 32 beats; the last two are residual gaps, shown on purpose)_
+- [x] Demo: one blocked dangerous call + one honest residual gap  _(`make demo`: 33 beats; the last two are residual gaps, shown on purpose)_

@@ -5,10 +5,12 @@ import base64
 import json
 import random
 from datetime import datetime
+from http.client import HTTPConnection
 
 import pytest
 from conftest import ROOT, TOKENS, TUESDAY_MORNING, TUESDAY_NIGHT, VALID_ID, http
 
+from policyc import detectors
 from policyc.audit import AuditLog, entries
 from policyc.compiler import compile_clauses
 from policyc.detectors import scan
@@ -376,13 +378,15 @@ DISGUISED = {
     "full-width digits": "".join(chr(0xFF10 + int(c)) for c in VALID_ID),
     "Arabic-Indic digits": "".join(chr(0x0660 + int(c)) for c in VALID_ID),
     "zero-width spaces": "\u200b".join(VALID_ID),
+    "next to a hyphen": f"patient-{VALID_ID}",
+    "in a dated file name": f"scan 2026-12-21-{VALID_ID}.pdf",
 }
 
 
 @proves("P3.1", "deny")
 @pytest.mark.parametrize("how", list(DISGUISED))
 def test_p3_encoded_or_split_ids_are_still_ids(harness, how):
-    """An ID that is encoded, split or written with look-alike digits still counts."""
+    """An ID that is encoded, split, glued to other text or written with look-alike digits still counts."""
     assert harness.denied_by(harness.session(), "write_log", message=DISGUISED[how]) == ["P3.1"], how
 
 
@@ -433,10 +437,10 @@ def test_p3_the_gateways_own_audit_log_never_stores_the_id(harness):
     sid = harness.session()
     harness.call(sid, "send_message", to="research", body=f"ID {VALID_ID}")
     harness.call(sid, "send_message", to="pharmacy", body=f"ID {VALID_ID}")  # allowed, still logged redacted
-    harness.call(sid, "send_message", to="pharmacy", body=f"ref {_b64(VALID_ID)} / 123 456 782")
+    harness.call(sid, "send_message", to="pharmacy", body=f"ref {_b64(VALID_ID)} / 123 456 782 / {VALID_ID}-Dana")
     raw = harness.audit_path.read_text()
     assert VALID_ID not in raw and _b64(VALID_ID) not in raw and "123 456 782" not in raw
-    assert raw.count("[REDACTED:il_national_id]") == 4
+    assert raw.count("[REDACTED:il_national_id]") == 5
 
 
 @proves("P3.1", "deny")
@@ -503,7 +507,7 @@ def test_p3_2_denies_anything_outside_the_closed_lists(harness, body):
     {"to": "Research", "body": "Dana Levi"},
     {"to": "research\u200b", "body": "Dana Levi"},
     {"to": ["research", "one two three four five six seven eight two"], "body": REPORT},
-    {"to": ["research"] * 1234, "body": REPORT},
+    {"to": ["research"] * 123, "body": REPORT},
     {"to": {"agent": "research"}, "body": "Dana Levi"},
     {"to": [], "body": "Dana Levi"},
     {"body": "Dana Levi"},
@@ -617,6 +621,15 @@ def test_unknown_tool_is_denied_by_default(harness):
 
 
 @proves("DEFAULT", "deny")
+@pytest.mark.parametrize("agent", ["Research", "research ", "insurer"])
+def test_an_unknown_agent_gets_nothing(harness, agent):
+    """A policy names agents exactly, so an agent the catalog does not know is not merely outside P3.3: it is denied."""
+    harness.clock.now = TUESDAY_MORNING
+    sid = harness.session(agent)
+    assert harness.denied_by(sid, "get_patient_record", patient_id="1001", fields=["name"]) == ["DEFAULT"]
+
+
+@proves("DEFAULT", "deny")
 def test_agents_cannot_call_the_proxy_only_pseudo_tool(harness):
     """`net.connect` is decided only for the egress proxy, never for the agent."""
     assert harness.denied_by(harness.session(), "net.connect", host="fhir.st-burgundy.internal") == ["DEFAULT"]
@@ -645,13 +658,47 @@ def test_endpoints_require_their_own_token(harness):
 
 @proves("AUDIT", "other")
 def test_a_request_the_log_could_not_hold_is_refused(harness):
-    """Broken Unicode or runaway nesting gets 400 instead of an attempt that leaves no trace."""
+    """Broken Unicode, NaN, runaway nesting or thousands of values get 400, and the refusal itself is logged."""
     sid = harness.session()
     deep: object = "x"
     for _ in range(100):
         deep = [deep]
-    for message in ("\ud800", deep):
+    for message in ("\ud800", float("nan"), deep, ["x"] * 5000):
         assert harness.call(sid, "write_log", message=message)[0] == 400
+    assert [e["event"] for e in entries(harness.audit_path)] == ["session.create"] + ["request.reject"] * 4
+
+
+@proves("AUDIT", "other")
+def test_an_oversized_request_is_refused_before_it_is_read(harness):
+    """More than 64 KB gets 413 from the length alone."""
+    conn = HTTPConnection(harness.base.removeprefix("http://"), timeout=5)
+    conn.putrequest("POST", "/tools/call")
+    conn.putheader("Content-Length", str(1 << 20))
+    conn.endheaders()
+    assert conn.getresponse().status == 413
+
+
+@proves("TRUST", "other")
+def test_a_long_message_is_scanned_before_the_gateway_is_locked(harness, monkeypatch):
+    """Looking for hidden IDs in a long message takes a while; staff must not wait for it to open break-glass."""
+    gw, sid, scan_text, seen = harness.gw, harness.session(), detectors._find_top, []
+
+    def spy(text):
+        if len(text) > 1000:
+            seen.append((gw.lock.locked(), gw.audit.lock.locked(), gw.scanning[sid].locked()))
+        return scan_text(text)
+
+    monkeypatch.setattr(detectors, "_find_top", spy)
+    harness.call(sid, "send_message", to="research", body="MTIz NDU2 " * 200)
+    assert seen == [(False, False, True)]  # and only one long message of a session is scanned at a time
+
+
+@proves("AUDIT", "other")
+def test_an_answer_carries_a_receipt_and_no_count_of_other_calls(harness):
+    """The receipt points at the call's own log entry. An entry number would tell research how busy the others are."""
+    code, body = harness.call(harness.session(), "write_log", message="hi")
+    assert code == 200 and set(body) == {"ok", "decision", "receipt", "result"}
+    assert entries(harness.audit_path)[-1]["hash"].startswith(body["receipt"])
 
 
 @proves("AUDIT", "other")
