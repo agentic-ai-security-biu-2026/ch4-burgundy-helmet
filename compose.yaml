@@ -90,7 +90,7 @@ services:
   # Synthetic hospital services on the far side of the egress proxy: full patient records
   # (the catalog's served_by), and lab results by accession number, which hold no PII.
   fhir: &hospital-service
-    image: python:3.13-slim
+    image: docker.io/library/python:3.13-slim
     command: ["python", "-m", "http.server", "80", "--directory", "/srv"]
     read_only: true
     stop_signal: SIGKILL

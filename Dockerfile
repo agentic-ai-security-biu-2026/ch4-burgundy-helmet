@@ -1,6 +1,6 @@
 # One small image for every policyc role: compiler, PEP, egress proxy, sandbox runner, demo.
 # Standard library only; nothing is installed at build time.
-FROM python:3.13-slim
+FROM docker.io/library/python:3.13-slim
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
 COPY policyc/ policyc/

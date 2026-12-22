@@ -54,10 +54,11 @@ All people, patients, hosts and identifiers below are synthetic.
    Step-ups are recorded through the control plane, never claimed by the agent. The record server takes
    prescriptions, too, so writing to it over the network counts as prescribing.
 
-6. **Policy 3 — patient identities stay inside the care team** (three sentences, three controls)
+6. **Policy 3 — patient identities stay inside the care team** (four sentences, four controls)
    *"Patient national ID numbers must never appear in messages to the `research` agent or in logs. Messages
    to the `research` agent may contain only the closed-list fields `sex`, `age_band`, `hba1c_band` and
-   `eligible`; free text is denied. The `research` agent must not read patient fields labeled `PII`."*
+   `eligible`; free text is denied. The `research` agent must not read patient fields labeled `PII`. The
+   `research` agent must not run scripts."*
    Intended control: **P3.1** denies a message to the research agent, and every `write_log` call, when any
    argument (keys and numbers included) contains a check-digit-valid Israeli national ID (Teudat Zehut),
    whether written plainly, split into groups ("123 456 782"), written with look-alike digits, or encoded
@@ -65,7 +66,9 @@ All people, patients, hosts and identifiers below are synthetic.
    detector, because it is a log too. A detector can always be out-smarted (an ID in words, or half per
    message), so **P3.2** does not try to recognise bad content: research gets a small record whose every
    value comes from a list the hospital wrote down in its catalog, and nothing else. **P3.3** stops the
-   research agent from simply reading the identities itself.
+   research agent from simply reading the identities itself. **P3.4** closes the back door: all scripts
+   share one machine, and a machine remembers more than files (for a minute, which ports a connection used),
+   so a script of the clinical assistant could leave an ID there for a script of the research agent.
 
 7. **Policy 4 — script and agent egress allowlist** (from the hospital's DevOps rules)
    *"Agents, and any scripts they run, may only read from `fhir.st-burgundy.internal` and
@@ -73,7 +76,7 @@ All people, patients, hosts and identifiers below are synthetic.
    Intended control: one clause, two enforcement points. The PEP denies `http_fetch` to any other
    host; the egress proxy, the sandbox's only route out, refuses connections to any other host, and
    passes on only `GET` and `HEAD` requests to these two. A script that could write to the lab server
-   could leave a patient's ID there for a script of the research agent, and go around policy 3. The
+   could leave a patient's ID there for the research agent to fetch, and go around policy 3. The
    sandbox network itself has no route to the internet, so a script that ignores the proxy gets nothing.
    The compiler also emits the same allowlist, methods included, as an OpenShell-shaped sandbox policy.
 

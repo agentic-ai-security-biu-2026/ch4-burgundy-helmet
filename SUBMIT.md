@@ -18,7 +18,7 @@ Full process: [hub submission guide](https://github.com/agentic-ai-security-biu-
 
 ## Challenge artifacts
 
-- [x] ≥2 NL policies → structured controls → enforced on harness  _(4 policies, 7 controls: `policies/hospital.md` → `build/controls.json` → PEP + egress proxy)_
+- [x] ≥2 NL policies → structured controls → enforced on harness  _(4 policies, 8 controls: `policies/hospital.md` → `build/controls.json` → PEP + egress proxy)_
 - [x] `SCENARIO.md` completed
 - [x] Tests or `TRACE.md` with allow + deny evidence  _(all three: `tests/`, `TRACE.md`, and the generated matrix `EVIDENCE.md`)_
 - [x] Demo: one blocked dangerous call + one honest residual gap  _(`make demo`: 33 beats; the last two are residual gaps, shown on purpose)_

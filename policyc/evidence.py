@@ -36,8 +36,8 @@ BUILT_IN = {
     "EGRESS": "Scripts reach the network only through the egress proxy, which asks the PEP; if the PEP is "
               "unreachable the proxy refuses.",
     "SANDBOX": "Scripts run one at a time, each with its own key. A connection without the running script's key is "
-               "refused, so none is charged to another session; a script cannot start another one, and nothing it "
-               "leaves behind reaches the next one (the wipe is proven by the end-to-end demo).",
+               "refused, so none is charged to another session; a script cannot start another one, and no file or "
+               "process of it is left for the next one (the wipe is proven by the end-to-end demo).",
     "TOPOLOGY": "The agent's network reaches only the PEP and the sandbox's only the PEP and the proxy (Docker "
                 "internal networks); proven by the end-to-end demo, not by unit tests.",
     "AUDIT": "Every decision, and everything staff do, is written to a hash-chained log before it takes effect; edits, "

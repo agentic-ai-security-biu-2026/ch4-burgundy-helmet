@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import socket
 import threading
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -82,9 +84,9 @@ except urllib.error.HTTPError as e:
         return [(e["session"], e["args"]["host"], e["decision"]) for e in entries(self.harness.audit_path)
                 if e.get("tool") == "net.connect"]
 
-    def raw(self, head: bytes, after: bytes = b"") -> bytes:
-        """Send the head of a proxy request, as the script that is running, and return the whole answer."""
-        self.harness.gw.running = "key", self.harness.session()
+    def raw(self, head: bytes, after: bytes = b"", agent: str = "clinical-assistant") -> bytes:
+        """Send the head of a proxy request, as the script of `agent` that is running, and return the whole answer."""
+        self.harness.gw.running = "key", self.harness.session(agent)
         host, port = self.proxy.split(":")
         with socket.create_connection((host, int(port)), timeout=5) as s:
             s.sendall(head + b"Proxy-Authorization: Basic " + base64.b64encode(b"script:key") + b"\r\n\r\n" + after)
@@ -174,14 +176,14 @@ def test_a_script_cannot_prescribe_at_the_record_server(net):
 @proves("P4", "deny")
 @proves("P4", "allow")
 def test_a_script_cannot_leave_data_at_a_server_it_may_read_from(net):
-    """The two listed servers are for reading. What a script of one agent wrote there, a script of another could
-    read: a way around P3 for a patient's ID. A tunnel is refused as well, since it hides what it carries."""
+    """The two listed servers are for reading. What a script wrote there, the research agent could fetch: a way
+    around P3 for a patient's ID. A tunnel is refused as well, since it hides what it carries."""
     harness = net.harness
     out = net.script(harness.session(), f"{net.labs}/Observation", data=VALID_ID.encode())
     assert "blocked 403" in out and '"control": "P4"' in out and "not a GET or HEAD" in out
     assert b'"control": "P4"' in net.raw(b"CONNECT " + net.labs[7:].encode() + b" HTTP/1.1\r\n")
     assert _Origin.hits == []
-    assert '"resourceType"' in net.script(harness.session("research"), f"{net.labs}/Observation/7")
+    assert harness.denied_by(harness.session("research"), "http_fetch", url=f"{net.labs}/Observation/7") == []
 
 
 @proves("P2", "deny")
@@ -206,10 +208,11 @@ def test_the_log_shows_what_a_script_asked_a_server_for(net):
 
 
 @proves("P3.3", "deny")
-def test_a_script_of_the_research_agent_cannot_read_the_record_server(net):
-    """A script acts for its agent: what research may not read at 10:30, its scripts may not fetch."""
-    out = net.script(net.harness.session("research"), f"{net.fhir}/Patient/1001")
-    assert "blocked 403" in out and '"control": "P3.3"' in out and _Origin.hits == []
+def test_a_script_of_the_research_agent_could_not_read_the_record_server(net):
+    """Research runs no scripts (P3.4). If one ran all the same, it would act for its agent: what research may not
+    read at 10:30, the proxy does not let its script fetch."""
+    answer = net.raw(b"GET " + net.fhir.encode() + b"/Patient/1001 HTTP/1.1\r\n", agent="research")
+    assert answer.startswith(b"HTTP/1.1 403") and b'"control": "P3.3"' in answer and _Origin.hits == []
 
 
 @proves("P1.2", "deny")
@@ -406,18 +409,39 @@ def test_the_sandbox_needs_its_own_token_and_never_wipes_a_normal_machine(net):
         sandbox.container_wipe()
 
 
+@proves("SANDBOX", "deny")
+def test_the_wipe_finds_every_folder_a_script_can_write_to(tmp_path, monkeypatch):
+    """Podman gives scripts more of them than Docker does. The wipe looks for them, and will not empty a disk."""
+    for folder in ("tmp/a", "run/lock", "var/tmp", "var/lib"):
+        (tmp_path / folder).mkdir(parents=True)
+    open_to_all = [tmp_path / folder for folder in ("tmp", "tmp/a", "run/lock", "var/tmp")]
+    monkeypatch.setattr(os, "access", lambda folder, mode: Path(folder) in open_to_all)
+    monkeypatch.setattr(sandbox.subprocess, "run", Mock(return_value=Mock(stdout="tmpfs\ntmpfs\ntmpfs\n")))
+    assert set(sandbox.writable(str(tmp_path))) == {tmp_path / f for f in ("tmp", "run/lock", "var/tmp")}
+    sandbox.writable.cache_clear()
+    sandbox.subprocess.run.return_value.stdout = "tmpfs\noverlayfs\ntmpfs\n"
+    with pytest.raises(RuntimeError, match="could write to a disk"):
+        sandbox.writable(str(tmp_path))
+
+
 @proves("TRUST", "deny")
 @proves("SANDBOX", "deny")
 def test_no_token_makes_a_script_staff(net, monkeypatch):
-    """A script reaches the gateway over the network they share. Whatever token it has learned, it gets 401."""
+    """A script reaches the gateway over the network they share. Whatever token it has learned, it gets 401. The
+    gateway finds out where scripts run before it starts one, and starts none if it cannot."""
     harness = net.harness
+    sid, other = harness.session(), harness.session("pharmacy")
+    harness.gw.script_host, lookup = "sandbox", Mock(side_effect=OSError("no such name"))
+    monkeypatch.setattr(socket, "gethostbyname_ex", lookup)
+    assert harness.call(sid, "run_script", code="print(1)")[1]["result"]["status"] == 503
+    harness.session()
+    assert lookup.call_count == 1  # staff do not have to wait for a slow name server
     harness.gw.script_host = "localhost"  # in this test everyone shares the scripts' address
+    monkeypatch.undo()
+    assert harness.call(other, "run_script", code="print(1)")[1]["result"]["body"]["stdout"] == "1\n"
     calls = {"/admin/sessions": TOKENS["admin"], "/tools/call": TOKENS["agent"], "/pdp/decide": TOKENS["proxy"]}
     assert [http(harness.base, path, {"agent": "research"}, token)[0] for path, token in calls.items()] == [401] * 3
     assert entries(harness.audit_path)[-1]["reason"] == "a script sent the proxy token"
-    harness.gw.script_host = "sandbox"  # the name stops resolving: the last known address still counts
-    monkeypatch.setattr(socket, "gethostbyname_ex", Mock(side_effect=OSError))
-    assert http(harness.base, "/admin/sessions", {"agent": "research"}, TOKENS["admin"])[0] == 401
 
 
 @proves("SANDBOX", "deny")

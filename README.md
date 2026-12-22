@@ -33,7 +33,7 @@ that quotes the English clause behind it. Anything it cannot translate exactly f
 
 ## The policies ([policies/hospital.md](policies/hospital.md))
 
-Four policies, seven sentences. Each sentence compiles to one control.
+Four policies, eight sentences. Each sentence compiles to one control.
 
 | | English (as written by the privacy office) | Enforced at |
 |---|---|---|
@@ -43,15 +43,17 @@ Four policies, seven sentences. Each sentence compiles to one control.
 | P3.1 | Patient national ID numbers must never appear in messages to the `research` agent or in logs. | PEP + audit redaction: plain, split or encoded IDs |
 | P3.2 | Messages to the `research` agent may contain only the closed-list fields `sex`, `age_band`, `hba1c_band` and `eligible`; free text is denied. | PEP: every value must be on the catalog's list |
 | P3.3 | The `research` agent must not read patient fields labeled `PII`. | PEP + egress proxy |
+| P3.4 | The `research` agent must not run scripts. | PEP: scripts share a machine, and what one leaves there another could read |
 | P4 | Agents, and any scripts they run, may only read from `fhir.st-burgundy.internal` and `labs.st-burgundy.internal`; all other network egress is denied. | PEP + egress proxy (`GET` and `HEAD` only) + network topology |
 
 An agent, a tool, an argument or a message recipient that the catalog does not describe is denied by default.
 
 ## Run it
 
-Requirements: Python 3.11+ (standard library only) and, for the full harness, Docker (Engine 26 or later)
-or rootless Podman (tested with 4.9) with Compose: `docker compose`, or podman-compose 1.3 or later.
-Clone the lab runtime **next to** this repo, as the challenge expects:
+Requirements: Python 3.11+ (standard library only) and, for the full harness, Docker (tested with Engine 26,
+28 and 29) or rootless Podman (tested with 4.9, 5.4 and 5.7) with Compose: `docker compose`, or podman-compose
+1.3 or later. Clone the lab runtime **next to** this repo, as the challenge expects (`make demo` clones it if
+it is missing):
 
 ```bash
 mkdir -p workdir && cd workdir
@@ -65,13 +67,14 @@ cd ch4-burgundy-helmet
 ```bash
 python3 -m policyc compile policies/hospital.md --catalog catalog/hospital.json --out build
 python3 -m policyc explain    # every control back in plain English, from the IR alone, next to its clause
-python3 -m policyc prove      # 178 tests generated from the IR: every condition on and off, at its edges
+python3 -m policyc prove      # 181 tests generated from the IR: every condition on and off, at its edges
 ```
 
 **2. Test** (allow and deny for every control through the live gateway, the proxy, the audit chain):
 
 ```bash
-pip install pytest && python3 -m pytest      # 269 passed, 6 xfailed (the xfails are documented gaps)
+python3 -m venv .venv && . .venv/bin/activate && pip install pytest
+python3 -m pytest      # 275 passed, 6 xfailed (the xfails are documented gaps)
 ```
 
 **3. Run the harness and the attack demo:**
@@ -84,9 +87,10 @@ make evidence    # regenerate EVIDENCE.md from the tests and a demo run
 make down
 ```
 
-`make e2e` runs all of these in order. With Podman add `COMPOSE="podman compose"` to each command. The
-first run writes random tokens to `.env`. The demo pins the gateway clock to Tuesday 22:30 in Israel so
-P1 is reproducible; start with `DEMO_CLOCK= make up` for the real clock. To try a rule of your own, edit
+`make e2e` runs all of these in order. They use Docker, or Podman where there is no Docker; with both,
+`make COMPOSE="podman compose" demo` chooses Podman. If port 8091 is taken, set `PEP_PORT`. The first run
+writes random tokens to `.env`. The demo pins the gateway clock to Tuesday 22:30 in Israel so P1 is
+reproducible; start with `DEMO_CLOCK= make up` for the real clock. To try a rule of your own, edit
 `policies/hospital.md` and run `make up`: the gateway then enforces the new text, or you read which sentence
 the compiler could not translate.
 

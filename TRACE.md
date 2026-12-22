@@ -2,7 +2,7 @@
 
 Real output, pasted unedited except where `…` marks a cut and in the `policyc check` answers, which are
 shortened to the decision, the control and the reason (the command also prints the clause and its line).
-The same cases are automated in `tests/` (269 tests plus 6 strict xfails for known gaps) and in the
+The same cases are automated in `tests/` (275 tests plus 6 strict xfails for known gaps) and in the
 end-to-end demo (`make e2e`); [EVIDENCE.md](EVIDENCE.md) maps every clause to them.
 
 ## Setup
@@ -360,6 +360,18 @@ $ python3 -m policyc check --tool get_patient_record --args '{"patient_id": "100
 
 Live: demo beat 13 (deny).
 
+### P3.4 The `research` agent must not run scripts
+
+```text
+$ python3 -m policyc check --tool run_script --args '{"code": "print(2 + 2)"}' --agent research --at 2026-12-22T10:30:00+02:00
+
+$ python3 -m policyc check --tool run_script --args '{"code": "print(2 + 2)"}' --agent pharmacy --at 2026-12-22T10:30:00+02:00
+```
+
+Not because of what the script says: scripts of all agents share one machine. Its files are wiped after each of
+them, but for a minute the kernel lists the ports of closed connections, and three ports can spell an ID.
+Live: demo beats 30 (deny) and 31 (allow, and the wipe at work).
+
 ### P4 Agents, and any scripts they run, may only read from `fhir.st-burgundy.internal` and `labs.st-burgundy.internal`; all other network egress is denied
 
 ```text
@@ -380,7 +392,7 @@ $ python3 -m policyc check --tool net.connect --args '{"host": "labs.st-burgundy
 [exit 3]
 ```
 
-The last one is a script that would leave data at the lab server, where a script of the research agent could read it.
+The last one is a script that would leave data at the lab server, where the research agent could read it.
 
 At the network layer the egress proxy asks the same controls. A script's upload (demo beat 17) in the audit trail:
 

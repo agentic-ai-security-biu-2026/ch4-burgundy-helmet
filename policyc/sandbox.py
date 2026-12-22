@@ -6,16 +6,19 @@ made for this run. Network isolation itself is not done here: in compose.yaml
 this service sits on an internal network with no route out, so ignoring the
 proxy settings gets a script nothing.
 
-Scripts run one at a time, and nothing a script leaves behind reaches the next
-one, which may belong to another session or agent: `container_wipe` kills every
-leftover process and empties every place a script can write to. Only the PEP
-holds the token to call this service, and while a script runs nobody can start
-another: a script that learned the token could otherwise queue one.
+Scripts run one at a time, and no file or process of a script is left for the
+next one, which may belong to another session or agent: `container_wipe` kills
+every leftover process and empties every folder a script can write to. It cannot
+wipe what the kernel remembers for a while, such as connections that are closing;
+that is one reason why the `research` agent runs no scripts at all (P3.4). Only
+the PEP holds the token to call this service, and while a script runs nobody can
+start another: a script that learned the token could otherwise queue one.
 """
 from __future__ import annotations
 
 import contextlib
 import ctypes
+import functools
 import hmac
 import json
 import os
@@ -31,8 +34,25 @@ from pathlib import Path
 from typing import BinaryIO
 
 LIMIT = 8192
-WRITABLE = ("/tmp", "/dev/shm", "/dev/mqueue")  # all a script can write to in the read-only container
 _PR_SET_DUMPABLE = 4
+
+
+@functools.cache
+def writable(root: str = "/") -> list[Path]:
+    """Every folder a script can write to. Engines differ: in a read-only container Docker leaves /tmp and two
+    folders in /dev, and Podman /var/tmp and /run/lock as well. All of them must be in memory: a disk that somebody
+    mounted by mistake is not ours to empty."""
+    found = []
+    for folder, inside, _ in os.walk(root):
+        if folder in ("/proc", "/sys"):
+            inside.clear()
+        elif os.access(folder, os.W_OK):
+            found.append(Path(folder))
+            inside.clear()
+    kinds = subprocess.run(["stat", "-f", "-c", "%T", *found], check=True, capture_output=True, text=True).stdout
+    if not set(kinds.split()) <= {"tmpfs", "mqueue"}:
+        raise RuntimeError(f"a script could write to a disk: {', '.join(map(str, found))}")
+    return found
 
 
 def container_wipe() -> None:
@@ -47,13 +67,12 @@ def container_wipe() -> None:
     with contextlib.suppress(ChildProcessError):
         while True:
             os.waitpid(-1, 0)
-    for root in map(Path, WRITABLE):
-        for entry in root.iterdir() if root.is_dir() else []:
-            if entry.is_dir() and not entry.is_symlink():
-                subprocess.run(["chmod", "-R", "u+rwX", str(entry)], check=True)
-                shutil.rmtree(entry)
-            else:
-                entry.unlink()
+    for entry in (e for folder in writable() for e in folder.iterdir()):
+        if entry.is_dir() and not entry.is_symlink():
+            subprocess.run(["chmod", "-R", "u+rwX", str(entry)], check=True)
+            shutil.rmtree(entry)
+        else:
+            entry.unlink()
     subprocess.run(["ipcrm", "--all"], check=True)  # System V shared memory, queues and semaphores
 
 

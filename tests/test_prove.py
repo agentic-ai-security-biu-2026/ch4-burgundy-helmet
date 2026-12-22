@@ -106,9 +106,9 @@ def test_generated_tests_notice_any_condition_that_is_dropped_or_changed(artifac
 def test_the_prove_command_reports_and_fails_on_a_wrong_decision(tmp_path, capsys, monkeypatch):
     assert main(["prove", "--controls", str(ROOT / "build/controls.json"), "--list"]) == 0
     out = capsys.readouterr().out
-    assert "P2    9 calls it must deny, 6 it must let pass: ok" in out and "0 failed" in out
+    assert "P2    must deny 9, must let pass 6: ok" in out and "0 failed" in out
     assert "deny  prescribe_medication physician step-up 301s ago" in out
     assert "deny  net.connect          sends POST to fhir.st-burgundy.internal" in out
     monkeypatch.setattr(prove, "_denied_by", lambda artifact, case: [])  # an enforcer that never denies
     assert main(["prove", "--controls", str(ROOT / "build/controls.json")]) == 1
-    assert "P4    10 calls it must deny, 6 it must let pass: FAILED" in capsys.readouterr().out
+    assert "P4    must deny 10, must let pass 6: FAILED" in capsys.readouterr().out

@@ -273,6 +273,7 @@ def decide(artifact: dict, tool: str, args: object, session: Session, now: float
                     break
                 misses.append(why)
             else:
-                denials.append({"control": ctl["id"], "reason": "; ".join(reasons + misses),
-                                "clause": ctl["text"], "source": ctl["source"]})
+                reason = "; ".join(reasons + misses) or f"{session.agent} may never call {tool}"
+                denials.append({"control": ctl["id"], "reason": reason, "clause": ctl["text"],
+                                "source": ctl["source"]})
     return Decision(not denials, denials, exceptions, consume if not denials else [])

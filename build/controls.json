@@ -3,7 +3,7 @@
   "compiler": "policyc/1",
   "source": {
     "file": "policies/hospital.md",
-    "sha256": "871d2e60c019a9e4cbddbda9706e5b25d8aaa43f0da0a6cbbf798f0493ede012",
+    "sha256": "064c4ad12cd27d28873d23987e409511dfe2b3de5012c457b74c505a9df9c07b",
     "lines_skipped": [
       "1-14"
     ]
@@ -409,12 +409,34 @@
       ]
     },
     {
+      "id": "P3.4",
+      "title": "Patient identities stay inside the care team",
+      "text": "The `research` agent must not run scripts",
+      "source": {
+        "file": "policies/hospital.md",
+        "line": 29
+      },
+      "effect": "deny",
+      "match": {
+        "tools": [
+          "run_script"
+        ],
+        "agents": [
+          "research"
+        ],
+        "from": "run scripts"
+      },
+      "when": [],
+      "unless": [],
+      "assumptions": []
+    },
+    {
       "id": "P4",
       "title": "Script and agent egress allowlist",
       "text": "Agents, and any scripts they run, may only read from `fhir.st-burgundy.internal` and `labs.st-burgundy.internal`; all other network egress is denied",
       "source": {
         "file": "policies/hospital.md",
-        "line": 32
+        "line": 33
       },
       "effect": "deny",
       "match": {

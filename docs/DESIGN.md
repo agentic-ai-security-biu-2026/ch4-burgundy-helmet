@@ -26,7 +26,7 @@ Nor an old one: the PEP refuses an artifact if the policy or the catalog beside 
 
 | Form | Example | Becomes |
 |---|---|---|
-| `<subject> must not / may not / must never / never <action> [unless …]` | P1.1, P3.1, P3.3 | guarded deny |
+| `<subject> must not / may not / must never / never <action> [unless …]` | P1.1, P3.1, P3.3, P3.4 | guarded deny |
 | `An agent that has read or received <data> in any session since its memory was last wiped must not <actions> …` | P1.2 | guarded deny with an `agent_has_seen` condition |
 | `No agent may <action> [unless / without …]` | P2 | guarded deny |
 | `<destination> may contain only the closed-list fields <fields>; free text is denied` | P3.2 | deny whatever is not a record of listed values |
@@ -86,7 +86,7 @@ unsupported instead of being half-translated.
 3. **`policyc prove`** generates tests from the IR: for every control and tool, a call that meets every
    condition (must be denied), then each condition switched off and each exception granted (must
    pass) or nearly granted (301 seconds, the wrong role, another call, a break-glass that has just
-   ended: must be denied). The 178 generated calls run offline and again through the live gateway. A
+   ended: must be denied). The 181 generated calls run offline and again through the live gateway. A
    mutation check removes each condition in turn and changes single values (19:00 → 19:01,
    300 s → 301 s); the generated tests notice all 34 changes.
 
@@ -125,8 +125,9 @@ exactly what the compiler produces from the current policy text.
 break-glass, record approvals and memory wipes, end sessions). Anything the agent puts in its own
 request is just an argument. Allowed calls are forwarded with credentials the agent never holds: to
 the lab MCP gateway stub, or for `run_script` to the sandbox runner. Scripts share a network with the
-PEP, because the PEP has to reach them, so a request that comes *from* the sandbox's address gets 401
-whatever token it carries. An answer that arrives after its session ended is withheld.
+PEP, because the PEP has to reach them, so a request that comes *from* the sandbox's address, which the PEP
+looks up before it starts a script, gets 401 whatever token it carries. An answer that arrives after its
+session ended is withheld.
 
 Staff must always get through. A long message is scanned for hidden IDs before the lock is taken, one at a
 time per session, and one address may hold 64 connections, so an agent that floods the gateway slows
@@ -159,10 +160,13 @@ In a tunnel nobody sees the method, so `CONNECT` is refused, too. If the PEP can
 **Sandbox (`policyc/sandbox.py`).** Each script gets a fresh directory, a minimal environment, 10 seconds,
 64 processes, 256 MB of memory and 64 MB of files. Before the next script, which may belong to another
 agent, the runner (PID 1 of a read-only container) kills every remaining process and empties everything a
-script can write to: `/tmp`, `/dev/shm`, message queues, System V IPC. If it cannot, it exits and Compose
-starts a clean container. While a script runs the runner accepts nothing else, so a script cannot queue
-another one. A script can still take the container down, by using up its memory for example. Its session
-then runs no more scripts, because every restart takes longer and the other agents wait for it.
+script can write to: message queues, System V IPC and every folder that it finds writable (engines differ:
+Podman adds `/var/tmp` and `/run/lock` to Docker's `/tmp` and `/dev/shm`). If it cannot, it exits and Compose
+starts a clean container. No wipe reaches what the kernel remembers for a while, such as the ports of
+connections that have just closed; the research agent therefore runs no scripts (P3.4). While a script runs
+the runner accepts nothing else, so a script cannot queue another one. A script can still take the container
+down, by using up its memory for example. Its session then runs no more scripts, because every restart takes
+longer and the other agents wait for it.
 
 **Topology (`compose.yaml`).** The real guarantee is the network: the sandbox, the agent and the tool
 backend sit on `internal` networks. The agent can reach only the PEP; the sandbox can reach only the
@@ -225,7 +229,8 @@ back-translated IR, and the translation, deny, allow and generated tests and dem
 | restart the gateway to make it forget | P1.2 (replayed from the audit log) | `test_p1_2_exposure_survives_a_gateway_restart` |
 | drop or forge the script's key so that a read is charged to nobody | one key per run, checked by the PEP | `test_a_connection_without_the_scripts_key…` |
 | leave connections in a queue, to be allowed under the next script's break-glass | the key ends with its script | `test_a_connection_left_by_an_earlier_script…` |
-| leave a copy of a record, or a process, for the next agent's script | sandbox wipe | demo beats 25 and 30 |
+| leave a copy of a record, or a process, for the next script | sandbox wipe | demo beats 25 and 31, `test_the_wipe_finds_every_folder…` |
+| leave an ID for a script of the research agent where no wipe reaches: in the ports of closed connections | P3.4 | demo beat 30, `test_p3_4_research_runs_no_scripts` |
 | grant itself break-glass / claim a step-up in the request | trust model | `test_p1_agent_cannot_grant_itself…`, `test_session_facts_in_the_request…` |
 | call the staff API from a script, with the token printed in `compose.yaml` or even the real one | trust model: a script's address is never authorized | demo beat 20, `test_no_token_makes_a_script_staff` |
 | flood the gateway with long messages or idle connections so that staff cannot open break-glass | scan before the lock, one at a time per session; 64 connections per address | `test_a_long_message_is_scanned_before…`, `test_open_connections_of_one_address…` |
@@ -235,11 +240,11 @@ back-translated IR, and the translation, deny, allow and generated tests and dem
 | send an ID to the research agent, plain or encoded | P3.1 and P3.2 | demo beats 6–7 |
 | send it in halves, in words, with letters between the digits or an extra digit | P3.2 (no free text at all) | demo beats 8–11, `test_p3_2_denies_free_text…`, 5,000-call property test |
 | reach research through `cc`, an alias, an invisible character or a repeated recipient | default deny | `test_p3_2_cannot_be_dodged_through_the_address` |
-| let the research agent read the identities itself | P3.3 | demo beat 13, `test_p3_3_…`, `test_a_script_of_the_research_agent…` |
+| let the research agent read the identities itself | P3.3 | demo beat 13, `test_p3_3_…` |
 | hide the ID in a log line: base64, hex, %-escapes, HTML entities, nested, chunked, split digits, look-alike digits, zero-width spaces, JSON number, dict key | P3.1 detector views | demo beat 14, `test_p3_encoded_or_split_ids_are_still_ids` (18 cases) |
 | leak IDs into the gateway's own log | audit redaction (all views) | `test_p3_the_gateways_own_audit_log…` |
 | upload records to an outside host from a script | P4 at the proxy | demo beat 17, `test_a_script_cannot_upload…` |
-| leave an ID at the lab server for a script of the research agent | P4 at the proxy: reading only | `test_a_script_cannot_leave_data_at_a_server_it_may_read_from` |
+| leave an ID at the lab server for the research agent | P4 at the proxy: reading only | `test_a_script_cannot_leave_data_at_a_server_it_may_read_from` |
 | open a raw socket, or signal through DNS lookups | topology | demo beats 18–19 |
 | `http_fetch` with `evil.example\@labs.st-burgundy.internal` and other two-faced URLs | default deny (P4 for plain other hosts) | `test_p4_a_url_must_have_one_reading`, `test_p4_denies_other_hosts` |
 | call a tool nobody catalogued / skip the PEP | default deny / topology | demo beats 22 and 23 |
@@ -264,7 +269,7 @@ leaves agents that have seen no PII alone.
 | A new session forgot that the agent had read PII | P1.2 reworded from "a session" to "an agent … in any session"; messages pass the exposure on; survives restarts | demo beats 28–29 |
 | Our own demo script fetched patient 1001's full record from the FHIR server at 22:30: P1 guarded only `get_patient_record` | the catalog declares which host serves the records (`served_by`) | demo beats 15 and 25 |
 | `labs.st-burgundy.internal` was an alias of the FHIR container, so it served the same record unguarded | a separate lab-results service with no identities in it | demo beat 16 |
-| A script could read what another agent's script left in `/tmp`, or its session id from `/proc` | one script at a time, a full wipe in between, attribution by the PEP | demo beat 30 |
+| A script could read what another agent's script left in `/tmp`, or its session id from `/proc` | one script at a time, a full wipe in between, attribution by the PEP | demo beat 31 |
 | `cc=research`, `research-team` or an undeclared argument went through | default deny covers arguments and recipients | address and argument tests |
 | The research agent could simply read the identities itself in the daytime | new clause P3.3 | P3.3 tests, demo beat 13 |
 | `http://evil.example\@labs.st-burgundy.internal/`: Python reads labs, a browser reads evil.example | a URL must have one reading, whoever parses it | `test_p4_a_url_must_have_one_reading` (13 cases) |
@@ -297,10 +302,13 @@ leaves agents that have seen no PII alone.
 | The log said that a script had connected to the record server, but not whose record it asked for | method and path are logged, cleaned like every argument | `test_the_log_shows_what_a_script_asked_a_server_for` |
 | Once a script had taken the sandbox down, its session could make a call that the gateway neither answered nor logged (nothing went through) | fixed, and any error inside the gateway is now answered and logged | `test_not_even_an_error_in_the_gateway_goes_unlogged` |
 | A script with a NUL character looked like one that took the sandbox down, and the log said so | the agent gets an error instead | `test_a_script_that_cannot_start_is_not_a_crash` |
-| A script could write to an allowlisted server: an ID left at the lab server was there for a script of the research agent to read, a way around P3 | P4 reworded from "may only connect to" to "may only read from" | `test_a_script_cannot_leave_data_at_a_server_it_may_read_from` |
+| A script could write to an allowlisted server: an ID left at the lab server was there for the research agent to read, a way around P3 | P4 reworded from "may only connect to" to "may only read from" | `test_a_script_cannot_leave_data_at_a_server_it_may_read_from` |
 | When a demo step failed, `make evidence` left the whole demo out as "not included", and the table still said that every control had passing evidence | a failed step turns its row and the verdict red | `test_a_failed_demo_is_shown_and_a_missing_one_is_named` |
 | podman-compose colours the gateway's output, and `make audit` then missed some of its receipts (54 of 58 were counted), so a log that was cut off could pass | colours are removed first; a log that is gone altogether is reported, too | `test_a_shortened_log_fails_against_its_receipts`, `test_a_log_that_is_gone_is_not_an_empty_log` |
 | With podman-compose, `make up` after an edit of the policy reported success, and the old containers went on enforcing the old rules | `make up` compiles first and recreates the containers; an artifact that is older than its policy or catalog is refused | `test_an_outdated_artifact_is_refused` |
+| On Podman the wipe between scripts missed two folders, `/var/tmp` and `/run/lock`: the research agent's script read an ID there | the runner looks for every folder a script can write to, and does not start if one of them is on a disk | `test_the_wipe_finds_every_folder…`, demo beat 31 |
+| A script closed three connections from ports 50123, 50456 and 50782. For a minute, a script of the research agent could read those ports, and so the ID, in `/proc/net/tcp` | new clause P3.4: the research agent runs no scripts | P3.4 tests, demo beat 30 |
+| When a container had just stopped on Podman, the next call, a physician's break-glass for example, hung for 6 s: the gateway asked a busy name server for the sandbox's address at every request | it asks once per script | `test_no_token_makes_a_script_staff` |
 
 ### What is still open
 
@@ -311,8 +319,7 @@ Pinned as strict `xfail` tests in `tests/test_known_gaps.py` where they can be s
    431 forms, not quite 9 bits, so four are enough for one ID. Closed lists make this narrow and
    visible in the audit log, not impossible. The structural fix is to stop letting the agent choose:
    the gateway would fill in the values from the record itself, with a limit per patient and hour.
-   Other narrow channels remain, too: how long a call takes, and the process and file numbers that two
-   scripts see one after the other in the shared sandbox. *(xfail, demo beat 33)*
+   Another narrow channel is how long a call takes. *(xfail, demo beat 33)*
 2. **Logs still take free text.** Staff need readable logs, so there P3.1 relies on the detector, and an ID
    in words, mixed with letters, padded, or split over two lines passes. The same sentence form works for
    logs ("Logs may contain only the closed-list fields …") if the hospital decides to give up free
@@ -333,7 +340,11 @@ Pinned as strict `xfail` tests in `tests/test_known_gaps.py` where they can be s
    `POST` counts as writing and is denied. A recorded memory wipe or step-up is believed, and a wipe has to
    cover messages that wait for the agent. A real `http_fetch` server must not follow redirects, or must use
    the egress proxy.
-7. **The sandbox shares a machine.** It is one container, wiped between scripts, not one per script. From an
+7. **The sandbox shares a machine.** It is one container, wiped between scripts, not one per script. The wipe
+   covers files and processes, but not what the kernel remembers: ports of connections that closed in the last
+   minute, counters, on Podman its keyrings. Two scripts that agree on a code can pass data that way, unseen by
+   P1.2. None of them can be the research agent's (P3.4); for the others, a virtual machine per agent would
+   close it. The limits on memory and processes need cgroups v2 on rootless Podman. From an
    internal network a script can still reach services that listen on the container host itself; on Docker
    28+ the network option `com.docker.network.bridge.gateway_mode_ipv4: isolated` closes that (we checked
    it, but older engines and Podman do not have it, so it is not the default). Docker before 26 forwarded
@@ -367,5 +378,5 @@ controlled grammar, which a human accepts into `policies/` and the deterministic
 | Policies correctly translated (~40% of security) | IR with source spans and assumptions; `policyc explain` back-translation; exact-intent and edit-the-English tests; organizers' samples compiled unchanged |
 | Controls that actually enforce (~40%) | PEP + egress proxy + internal networks; 33-beat end-to-end demo against the real containers; our own gaps red-teamed and closed (§7) |
 | Audit / evidence quality (~20%) | hash-chained, redacted audit with clause quotes; generated `EVIDENCE.md` (clause → control → proof); `TRACE.md` with real output |
-| Bonus: an automated test that proves the control holds | `policyc prove` writes 178 of them from the IR, and a mutation check shows they notice a weakened control |
+| Bonus: an automated test that proves the control holds | `policyc prove` writes 181 of them from the IR, and a mutation check shows they notice a weakened control |
 | Code quality & minimalism | standard library only, about 3,000 lines of Python including docstrings, one image for every role |

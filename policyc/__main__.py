@@ -59,7 +59,7 @@ def cmd_prove(a: argparse.Namespace) -> int:
     for control in artifact["controls"]:
         mine = [(c, ok) for c, ok in results if c.control == control["id"]]
         denies = sum(c.deny for c, _ in mine)
-        print(f"{control['id']:<5} {denies} calls it must deny, {len(mine) - denies} it must let pass: "
+        print(f"{control['id']:<5} must deny {denies}, must let pass {len(mine) - denies}: "
               f"{'ok' if all(ok for _, ok in mine) else 'FAILED'}")
         for c, ok in mine:
             if a.list or not ok:

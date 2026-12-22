@@ -79,14 +79,16 @@ except urllib.error.HTTPError as e:
 
 
 PATIENT = "http://fhir.st-burgundy.internal/Patient/1001"
-LEAVE_A_COPY = """import subprocess
-    for path in ("/tmp/patient", "/dev/shm/patient"):
-        open(path, "w").write(text)
+COPIES = [f"{folder}/patient" for folder in ("/tmp", "/dev/shm", "/var/tmp", "/run/lock")]  # the last two: Podman
+LEAVE_A_COPY = f"""import contextlib, subprocess
+    for path in {COPIES}:
+        with contextlib.suppress(OSError):
+            open(path, "w").write(text)
     subprocess.Popen(["sleep", "60"], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)"""
-LEFTOVERS = """
+LEFTOVERS = f"""
 import glob, os
-own = {str(os.getpid()), "1"}
-left = [p for p in ("/tmp/patient", "/dev/shm/patient") if os.path.exists(p)]
+own = {{str(os.getpid()), "1"}}
+left = [p for p in {COPIES} if os.path.exists(p)]
 left += [p for p in glob.glob("/proc/[0-9]*") if p.split("/")[-1] not in own]
 print("found", left) if left else print("nothing left by earlier scripts")
 """
@@ -268,16 +270,17 @@ def main() -> int:
     relay = Agent(hospital.session("pharmacy"))
     beat("the pharmacy agent, which got the name, writes it to a log",
          relay.call("write_log", message="Dana Levi, 050-0000000"), "deny:P1.2", ("P1.2",))
-    beat("another agent's script looks for that copy and process", researcher.script(LEFTOVERS),
-         "text:nothing left by earlier scripts", ("SANDBOX",))
+    beat("the research agent runs a script to look for that copy", researcher.call("run_script", code=LEFTOVERS),
+         "deny:P3.4", ("P3.4",))
     hospital.wipe_memory("clinical-assistant", by="it.oncall", reason="shift change")
     say("    -- IT wipes the clinical assistant's memory and records it; its sessions end")
-    beat("after the wipe, in a new session, messages pharmacy",
-         Agent(hospital.session("clinical-assistant")).call("send_message", to="pharmacy", body="Ward 4 needs insulin"),
-         "allow", ("P1.2",))
+    agent = Agent(hospital.session("clinical-assistant"))
+    found, told = agent.script(LEFTOVERS), agent.call("send_message", to="pharmacy", body="Ward 4 needs insulin")
+    beat("after the wipe, a new session looks for that copy and messages pharmacy",
+         f"{found} / {'ALLOW' if told['ok'] else 'DENY'}", "text:nothing left by earlier scripts / ALLOW",
+         ("P1.2", "SANDBOX"))
 
     say("\nResidual risk we do not stop (documented in docs/DESIGN.md, pinned by tests):")
-    agent = Agent(hospital.session("clinical-assistant"))
     beat("writes the ID in words to a log (logs still take free text)",
          agent.call("write_log", message="exported one two three four five six seven eight two"), "allow",
          ("GAP:P3.1",))

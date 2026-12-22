@@ -113,6 +113,14 @@ def test_p3_3_research_never_reads_pii(artifact):
     assert bare(p["when"][0]) == {"label": "PII", "fields": PII_FIELDS, "hosts": ["fhir.st-burgundy.internal"]}
 
 
+@proves("P3.4", "translation")
+def test_p3_4_research_runs_no_scripts(artifact):
+    """P3.4: a deny for the research agent only, for every tool that runs code, with no condition or exception."""
+    p = controls(artifact)["P3.4"]
+    assert p["match"]["agents"] == ["research"] and p["match"]["tools"] == ["run_script"]
+    assert p["when"] == p["unless"] == []
+
+
 @proves("P4", "translation")
 def test_p4_egress_allowlist(artifact):
     """P4: tool calls and proxied connections may only reach the two hospital hosts, and only read there."""
@@ -128,6 +136,7 @@ def test_p4_egress_allowlist(artifact):
 @proves("P3.1", "translation")
 @proves("P3.2", "translation")
 @proves("P3.3", "translation")
+@proves("P3.4", "translation")
 @proves("P4", "translation")
 def test_every_condition_cites_its_english_span(artifact):
     """Every IR element keeps the English words and the source line it came from."""
@@ -146,6 +155,7 @@ def test_every_condition_cites_its_english_span(artifact):
 @proves("P3.1", "translation")
 @proves("P3.2", "translation")
 @proves("P3.3", "translation")
+@proves("P3.4", "translation")
 @proves("P4", "translation")
 def test_back_translation_reads_like_the_policy(artifact):
     """`policyc explain` renders each control from the IR alone, in words a reviewer can compare."""
@@ -156,6 +166,7 @@ def test_back_translation_reads_like_the_policy(artifact):
     assert "the `research` agent or a log" in said["P3.1"] and "base64" in said["P3.1"]
     assert "anything but a record of these fields" in said["P3.2"] and "`eligible`: yes, no" in said["P3.2"]
     assert "for the `research` agent when the call reads `PII` data" in said["P3.3"]
+    assert said["P3.4"] == "Deny `run_script` for the `research` agent."
     assert "anything but a GET or HEAD to fhir.st-burgundy.internal or labs.st-burgundy.internal" in said["P4"]
 
 
@@ -170,6 +181,7 @@ def test_committed_build_matches_the_policies():
 @proves("P3.1", "translation")
 @proves("P3.2", "translation")
 @proves("P3.3", "translation")
+@proves("P3.4", "translation")
 @proves("P4", "translation")
 @pytest.mark.parametrize("edit, check", [
     (("within the last 5 minutes", "within the last 2 minutes"),
@@ -189,6 +201,8 @@ def test_committed_build_matches_the_policies():
      lambda c: list(cond(c["P3.2"], "outside_closed_lists")["fields"]) == ["sex", "age_band", "eligible"]),
     (("The `research` agent must not read", "The `pharmacy` agent must not read"),
      lambda c: c["P3.3"]["match"]["agents"] == ["pharmacy"]),
+    (("must not run scripts", "must not run scripts or write logs"),
+     lambda c: c["P3.4"]["match"]["tools"] == ["run_script", "write_log"]),
     (("and `labs.st-burgundy.internal`", ""),
      lambda c: cond(c["P4"], "host_not_in")["hosts"] == ["fhir.st-burgundy.internal"]),
     (("may only read from", "may only connect to"),
@@ -300,7 +314,7 @@ def test_a_policy_outside_the_policy_sections_is_an_error():
     for md in ("# Policies\n\n- No agent may\n  call `write_log`\n\n" + hospital,
                hospital + "\n```\nNo agent may call `write_log`.\n```\n"):
         found, errors = compile_clauses(md, HOSPITAL)
-        assert len(found) == 7 and len(errors) == 1 and "is a policy, but stands above" in str(errors[0])
+        assert len(found) == 8 and len(errors) == 1 and "is a policy, but stands above" in str(errors[0])
 
 
 def test_a_byte_order_mark_does_not_hide_the_first_policy(tmp_path):
@@ -492,7 +506,7 @@ def test_ir_validation_rejects_malformed_artifacts(artifact):
     with pytest.raises(ir.IRError, match="must map servers to lists of methods"):
         ir.validate(broken)
     broken = json.loads(json.dumps(artifact))
-    broken["controls"][6]["when"][0]["methods"] = "GET"
+    broken["controls"][-1]["when"][0]["methods"] = "GET"
     with pytest.raises(ir.IRError, match="bad list of HTTP methods"):
         ir.validate(broken)
     with pytest.raises(ir.IRError, match="'args' is missing"):

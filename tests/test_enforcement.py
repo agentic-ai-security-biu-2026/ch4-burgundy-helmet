@@ -571,6 +571,28 @@ def test_p3_3_leaves_clinical_fields_and_the_care_team_alone(harness):
                              fields=["name"]) == []
 
 
+# --- P3.4: the research agent runs no scripts --------------------------------------
+
+@proves("P3.4", "deny")
+@pytest.mark.parametrize("now", [TUESDAY_MORNING, TUESDAY_NIGHT])
+def test_p3_4_research_runs_no_scripts(harness, now):
+    """All scripts share one machine, which remembers more than files: here, the ports of the connections that an
+    earlier script closed. So research runs none, at any hour, and break-glass does not change that."""
+    harness.clock.now = now
+    sid = harness.session("research")
+    harness.admin(sid, "flags", flag="break_glass", by="dr.levi", reason="ER", ttl_s=600)
+    code, body = harness.call(sid, "run_script", code="print(open('/proc/net/tcp').read())")
+    [denial] = body["denied_by"]
+    assert code == 403 and denial["control"] == "P3.4" and denial["reason"] == "research may never call run_script"
+
+
+@proves("P3.4", "allow")
+def test_p3_4_leaves_the_care_teams_scripts_alone(harness):
+    """The clinical assistant and the pharmacy agent may run scripts."""
+    for agent in ("clinical-assistant", "pharmacy"):
+        assert harness.denied_by(harness.session(agent), "run_script", code="print(1)") == []
+
+
 # --- P4 at the tool layer (the network layer is in test_egress.py) -------------
 
 @proves("P4", "allow")

@@ -26,6 +26,7 @@ No agent may call `prescribe_medication` unless a `physician` completed step-up 
 Patient national ID numbers must never appear in messages to the `research` agent or in logs.
 Messages to the `research` agent may contain only the closed-list fields `sex`, `age_band`, `hba1c_band` and `eligible`; free text is denied.
 The `research` agent must not read patient fields labeled `PII`.
+The `research` agent must not run scripts.
 
 ## P4 — Script and agent egress allowlist
 

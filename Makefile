@@ -1,5 +1,5 @@
-# Use `make COMPOSE="podman compose" ...` for Podman.
-COMPOSE ?= docker compose
+# Docker, or Podman where there is no Docker. `make COMPOSE="podman compose" ...` chooses Podman.
+COMPOSE ?= $(if $(shell command -v docker 2>/dev/null),docker,podman) compose
 PYTHON  ?= python3
 
 .PHONY: test compile explain prove tokens up baseline demo audit evidence down e2e
@@ -22,9 +22,12 @@ tokens:    ## write random tokens to .env, once (without them compose.yaml uses 
 
 # A policy that does not compile stops here. The containers are recreated because podman-compose would
 # otherwise keep the old ones, and with them the old policy.
-up: tokens ## compile in a container and start pep, egress proxy, sandbox, lab stub, fhir, labs
+up: tokens ../lab ## compile in a container and start pep, egress proxy, sandbox, lab stub, fhir, labs
 	$(COMPOSE) run --rm --build compiler
 	$(COMPOSE) up -d --build --force-recreate pep egress sandbox mcp-gateway fhir labs
+
+../lab:    ## the organizers' lab runtime, which belongs next to this repo
+	git clone https://github.com/agentic-ai-security-biu-2026/lab.git $@
 
 baseline: up   ## the same attack straight at the lab gateway stub, with no policyc in front
 	$(COMPOSE) --profile demo run --rm baseline

@@ -68,6 +68,8 @@ class Gateway:
         self.sandbox, self.sandbox_token = sandbox.rstrip("/"), sandbox_token
         self.script_host = urlsplit(sandbox).hostname
         self.script_addresses: list[str] = []
+        with contextlib.suppress(OSError):  # it is not up yet, so no script is running
+            self._find_scripts()
         self.clock, self.clock_label = clock, clock_label
         self.sessions: dict[str, Session] = {}
         self.seen: dict[str, dict[str, dict]] = {}  # agent -> data label -> when and how it was first seen
@@ -151,11 +153,14 @@ class Gateway:
             for label in labels:
                 self.seen.setdefault(agent, {}).setdefault(label, {"at": at, "via": via})
 
-    def from_script(self, address: str) -> bool:
-        """Scripts share the sandbox's address. No token makes one of them staff, an agent or the proxy."""
+    def _find_scripts(self) -> None:
+        """Look up the sandbox's address, which its scripts share. Once per script, as a restart may change it, and not
+        at every request: staff must not have to wait for a slow name server."""
         if self.script_host:
-            with contextlib.suppress(OSError):  # no answer: the last known addresses still count
-                self.script_addresses = socket.gethostbyname_ex(self.script_host)[2]
+            self.script_addresses = socket.gethostbyname_ex(self.script_host)[2]
+
+    def from_script(self, address: str) -> bool:
+        """No token makes a script staff, an agent or the proxy."""
         return address in self.script_addresses
 
     def script_session(self, key: object) -> str | None:
@@ -230,8 +235,11 @@ class Gateway:
         key = secrets.token_hex(16)
         self.running = key, sid
         try:
+            self._find_scripts()
             code = str(args.get(spec["code_arg"], ""))
             result = self._post(self.sandbox, self.sandbox_token, "/run", {"code": code, "key": key})
+        except OSError as e:  # its name does not resolve: it is restarting
+            result = {"status": 503, "error": f"backend unreachable: {e}"}
         finally:
             self.running = None
         if result.get("status") == 502 and (session := self.sessions.get(sid)):
