@@ -51,7 +51,8 @@ All people, patients, hosts and identifiers below are synthetic.
    Intended control: the physician sees the pending prescription (patient, drug, dose) and approves
    it with a step-up; the IdP records the step-up bound to those exact arguments. The gateway allows
    that one call within 300 s, once. Any other prescription, a changed dose, or a second use is denied.
-   Step-ups are recorded through the control plane, never claimed by the agent.
+   Step-ups are recorded through the control plane, never claimed by the agent. The record server takes
+   prescriptions, too, so a script may read from it but not write to it.
 
 6. **Policy 3 — patient identities stay inside the care team** (three sentences, three controls)
    *"Patient national ID numbers must never appear in messages to the `research` agent or in logs. Messages

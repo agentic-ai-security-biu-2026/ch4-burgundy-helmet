@@ -27,6 +27,7 @@ def _marks() -> dict[tuple[str, str], list[str]]:
 
 @pytest.mark.proves("AUDIT", "other")
 def test_every_control_has_translation_deny_and_allow_tests(artifact):
+    """A control without a translation, a deny and an allow test fails the build."""
     marks = _marks()
     missing = [(c["id"], kind) for c in artifact["controls"] for kind in ("translation", "deny", "allow")
                if (c["id"], kind) not in marks]

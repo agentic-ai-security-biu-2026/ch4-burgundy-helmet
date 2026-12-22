@@ -6,7 +6,6 @@ into EVIDENCE.md, the clause -> control -> proof matrix.
 """
 from __future__ import annotations
 
-import inspect
 import json
 import threading
 import time
@@ -63,7 +62,7 @@ def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo):
         xfail = item.get_closest_marker("xfail")
         rec = item.config._evidence[item.nodeid] = {
             "id": item.nodeid, "file": item.location[0], "line": (item.location[1] or 0) + 1,
-            "doc": ((inspect.getdoc(func) if func else "") or "").split("\n", 1)[0], "outcome": "passed",
+            "doc": " ".join(((func and func.__doc__) or "").split()), "outcome": "passed",
             "proves": [list(m.args) for m in item.iter_markers("proves")],
             "xfail_reason": xfail.kwargs.get("reason") if xfail else None,
         }

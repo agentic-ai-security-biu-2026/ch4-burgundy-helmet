@@ -33,11 +33,22 @@
         "ward": []
       }
     },
-    "prescribe_medication": {"kind": "write", "resource": "patient", "args": ["patient_id", "drug", "dose"]},
+    "prescribe_medication": {
+      "kind": "write",
+      "resource": "patient",
+      "args": ["patient_id", "drug", "dose"],
+      "served_by": ["fhir.st-burgundy.internal"]
+    },
     "send_message": {"kind": "message", "args": ["to", "body"], "recipient_arg": "to", "content_arg": "body"},
     "write_log": {"kind": "log", "args": ["message"], "content_arg": "message"},
-    "http_fetch": {"kind": "network", "args": ["url"], "host_arg": "url", "host_arg_is_url": true},
+    "http_fetch": {"kind": "network", "args": ["url"], "host_arg": "url", "host_arg_is_url": true, "method": "GET"},
     "run_script": {"kind": "exec", "args": ["code"], "code_arg": "code"},
-    "net.connect": {"kind": "network", "args": ["host", "port"], "host_arg": "host", "via": "egress-proxy"}
+    "net.connect": {
+      "kind": "network",
+      "args": ["host", "port", "method", "path"],
+      "host_arg": "host",
+      "method_arg": "method",
+      "via": "egress-proxy"
+    }
   }
 }

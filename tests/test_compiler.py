@@ -74,9 +74,12 @@ def test_p1_2_no_outbound_after_hours_once_an_agent_saw_pii(artifact):
 
 @proves("P2", "translation")
 def test_p2_prescribing_needs_a_step_up_for_that_exact_prescription(artifact):
-    """P2: a physician step-up bound to the exact prescription, at most 5 minutes old."""
+    """P2: a physician step-up bound to the exact prescription, at most 5 minutes old, at every door."""
     p = controls(artifact)["P2"]
     assert p["match"]["tools"] == ["prescribe_medication"] and p["when"] == []
+    assert p["match"]["hosts"] == {"fhir.st-burgundy.internal": ["GET", "HEAD"]}
+    assert p["assumptions"] == ["fhir.st-burgundy.internal does the same over HTTP; any request to it but GET or HEAD "
+                                "counts as this call"]
     assert bare(cond(p, "step_up")) == {"role": "physician", "max_age_s": 300, "scope": "call"}
 
 
@@ -208,6 +211,18 @@ def test_a_catalog_without_a_record_server_keeps_p1_on_the_read_tool():
     assert p["match"]["tools"] == ["get_patient_record"] and cond(p, "reads_any_field")["hosts"] == []
 
 
+def test_calling_a_tool_includes_its_server():
+    """`served_by` counts for whatever a policy says about calling a tool: a read tool's server at any request."""
+    night = "No agent may call {} outside business hours"
+    c = one(night.format("`get_patient_record`"))
+    assert c["match"]["hosts"] == {"fhir.st-burgundy.internal": []}
+    assert "or any request to fhir.st-burgundy.internal, for any agent" in sentence(c)
+    assert one(night.format("`prescribe_medication` or `get_patient_record`"))["match"]["hosts"] == c["match"]["hosts"]
+    assert "hosts" not in one(night.format("`write_log`"))["match"]
+    artifact = {"agents": HOSPITAL["agents"], "tools": HOSPITAL["tools"], "controls": [c]}
+    assert all(ok for _, ok in prove.run(artifact))
+
+
 @proves("FAIL-CLOSED", "deny")
 @pytest.mark.parametrize("text, expected", [
     ("No agent may call `delete_patient` unless a `physician` completed step-up authentication "
@@ -305,22 +320,28 @@ def _twice(catalog: dict) -> str:
     return json.dumps(catalog).replace('"tools": {', '"tools": {"get_patient_record": ' + text + ", ", 1)
 
 
+MISTAKES = {
+    "misspelt key": lambda c, record: record.update(served_By=record.pop("served_by")),
+    "text for a list of hosts": lambda c, record: record.update(served_by="fhir.st-burgundy.internal"),
+    "host in capitals": lambda c, record: record.update(served_by=["FHIR.st-burgundy.internal"]),
+    "URL for a host": lambda c, record: record.update(served_by=["http://fhir.st-burgundy.internal"]),
+    "text for a list of labels": lambda c, record: record["fields"].update(name="PII"),
+    "undeclared argument": lambda c, record: record.update(fields_arg="field"),
+    "misspelt kind": lambda c, record: c["tools"].update(send_fax={"kind": "mesage", "args": ["to", "body"]}),
+    "key of another kind of tool": lambda c, record: c["tools"]["write_log"].update(served_by=["log.example"]),
+    "network tool without a host": lambda c, record: c["tools"].update(get={"kind": "network", "args": ["url"]}),
+    "text for a tool": lambda c, record: c["tools"].update(send_fax="sends a fax"),
+    "tool described twice": lambda c, record: _twice(c),
+    "text for a closed list": lambda c, record: c["closed_lists"].update(eligible="yes or no"),
+    "9:00 for 09:00": lambda c, record: c["business_hours"].update(end="9:00"),
+    "unknown time zone": lambda c, record: c["business_hours"].update(tz="Asia/Jerusalm"),
+    "no agents": lambda c, record: c.pop("agents"),
+    "broken JSON": lambda c, record: json.dumps(c)[:-1],
+}
+
+
 @proves("FAIL-CLOSED", "deny")
-@pytest.mark.parametrize("spoil", [
-    lambda c, record: record.update(served_By=record.pop("served_by")),
-    lambda c, record: record.update(served_by="fhir.st-burgundy.internal"),
-    lambda c, record: record["fields"].update(name="PII"),
-    lambda c, record: record.update(fields_arg="field"),
-    lambda c, record: c["tools"].update(send_fax={"kind": "mesage", "args": ["to", "body"]}),
-    lambda c, record: c["closed_lists"].update(eligible="yes or no"),
-    lambda c, record: c["business_hours"].update(end="9:00"),
-    lambda c, record: c["business_hours"].update(tz="Asia/Jerusalm"),
-    lambda c, record: c.pop("agents"),
-    lambda c, record: _twice(c),
-    lambda c, record: json.dumps(c)[:-1],
-], ids=["misspelt key", "text for a list of hosts", "text for a list of labels", "undeclared argument", "misspelt kind",
-        "text for a closed list", "9:00 for 09:00", "unknown time zone", "no agents", "tool described twice",
-        "broken JSON"])
+@pytest.mark.parametrize("spoil", MISTAKES.values(), ids=MISTAKES)
 def test_a_mistake_in_the_catalog_fails_the_build(spoil, tmp_path, capsys):
     """Each of these would quietly take a tool, a host, a label or the evening out of a control."""
     catalog = copy.deepcopy(HOSPITAL)
@@ -358,7 +379,7 @@ def test_unresolved_subject_widens_the_deny_and_says_so():
     """A subject the catalog does not know widens the deny to every agent, and the IR records that."""
     c = one("Night-shift agents must not call `prescribe_medication`")
     assert c["match"]["agents"] == ["*"]
-    assert "fail-safe widening" in c["assumptions"][0]
+    assert "fail-safe widening" in c["assumptions"][-1]
 
 
 def test_named_agent_subject_narrows_the_deny():
@@ -435,5 +456,9 @@ def test_ir_validation_rejects_malformed_artifacts(artifact):
         ir.validate(broken)
     with pytest.raises(ir.IRError, match="unsupported ir_version"):
         ir.validate(dict(artifact, ir_version=2))
+    broken = json.loads(json.dumps(artifact))
+    broken["controls"][2]["match"]["hosts"] = ["fhir.st-burgundy.internal"]
+    with pytest.raises(ir.IRError, match="must map servers to lists of methods"):
+        ir.validate(broken)
     with pytest.raises(ir.IRError, match="'args' is missing"):
         ir.validate(dict(artifact, tools=dict(artifact["tools"], fax={"kind": "message"})))

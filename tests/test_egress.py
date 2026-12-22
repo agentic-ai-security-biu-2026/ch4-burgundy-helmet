@@ -62,14 +62,14 @@ class Net:
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read())
 
-    def script(self, sid: str, url: str, before: str = "", proxy: str = "") -> str:
-        """Run a script in session `sid` that fetches `url`; return what it printed."""
+    def script(self, sid: str, url: str, before: str = "", proxy: str = "", data: bytes | None = None) -> str:
+        """Run a script in session `sid` that fetches `url`, or posts `data` to it; return what it printed."""
         code, body = self.harness.call(sid, "run_script", code=f"""
 import urllib.request, urllib.error
 {before}
 opener = urllib.request.build_opener(*([urllib.request.ProxyHandler({{"http": {proxy!r}}})] if {proxy!r} else []))
 try:
-    print(opener.open({url!r}).read().decode())
+    print(opener.open({url!r}, {data!r}).read().decode())
 except urllib.error.HTTPError as e:
     print("blocked", e.code, e.read().decode())
 """)
@@ -81,6 +81,14 @@ except urllib.error.HTTPError as e:
     def connections(self) -> list[tuple]:
         return [(e["session"], e["args"]["host"], e["decision"]) for e in entries(self.harness.audit_path)
                 if e.get("tool") == "net.connect"]
+
+    def raw(self, head: bytes, after: bytes = b"") -> bytes:
+        """Send the head of a proxy request, as the script that is running, and return the whole answer."""
+        self.harness.gw.running = "key", self.harness.session()
+        host, port = self.proxy.split(":")
+        with socket.create_connection((host, int(port)), timeout=5) as s:
+            s.sendall(head + b"Proxy-Authorization: Basic " + base64.b64encode(b"script:key") + b"\r\n\r\n" + after)
+            return s.makefile("rb").read()
 
 
 @pytest.fixture
@@ -123,12 +131,7 @@ def test_a_script_cannot_upload_to_an_outside_host(net):
 @proves("EGRESS", "deny")
 def test_tls_connect_to_other_hosts_is_refused(net):
     """CONNECT (TLS) to an outside host gets 403 too."""
-    net.harness.gw.running = "key", net.harness.session()
-    host, port = net.proxy.split(":")
-    with socket.create_connection((host, int(port)), timeout=5) as s:
-        s.sendall(b"CONNECT pastebin.com:443 HTTP/1.1\r\nHost: pastebin.com:443\r\n"
-                  b"Proxy-Authorization: Basic " + base64.b64encode(b"script:key") + b"\r\n\r\n")
-        answer = s.makefile("rb").read()
+    answer = net.raw(b"CONNECT pastebin.com:443 HTTP/1.1\r\nHost: pastebin.com:443\r\n")
     assert answer.startswith(b"HTTP/1.1 403 Forbidden") and b'"control": "P4"' in answer
 
 
@@ -145,6 +148,47 @@ def test_at_night_a_script_cannot_read_the_record_server_without_break_glass(net
     assert "blocked" not in net.script(sid, f"{net.labs}/Observation/7")
     harness.admin(sid, "flags", flag="break_glass", by="dr.levi", reason="ER", ttl_s=600)
     assert '"resourceType": "Patient"' in net.script(sid, f"{net.fhir}/Patient/1001")
+
+
+@proves("P2", "deny")
+@proves("P2", "allow")
+def test_a_script_cannot_prescribe_at_the_record_server(net):
+    """In business hours a script may read the records over HTTP. Anything but GET or HEAD, or a tunnel that hides
+    the method, could write a prescription there: that needs the physician, and break-glass is no substitute."""
+    harness = net.harness
+    host = net.fhir.removeprefix("http://").encode()
+    for method in (b"POST", b"PUT", b"DELETE"):
+        answer = net.raw(method + b" http://" + host + b"/MedicationRequest HTTP/1.1\r\n")
+        assert answer.startswith(b"HTTP/1.1 403") and b'"control": "P2"' in answer
+    assert b'"control": "P2"' in net.raw(b"CONNECT " + host + b" HTTP/1.1\r\n")
+    assert _Origin.hits == []
+    assert b"resourceType" in net.raw(b"GET http://" + host + b"/Patient/1001 HTTP/1.1\r\n")
+    assert b"resourceType" in net.raw(b"POST " + net.labs.encode() + b"/Observation HTTP/1.1\r\n")
+    harness.clock.now = TUESDAY_NIGHT
+    sid = harness.session()
+    harness.admin(sid, "flags", flag="break_glass", by="dr.levi", reason="ER", ttl_s=600)
+    out = net.script(sid, f"{net.fhir}/MedicationRequest", data=b"oxycodone")
+    assert "blocked 403" in out and '"control": "P2"' in out
+
+
+@proves("P2", "deny")
+def test_a_second_request_cannot_hide_behind_a_read(net):
+    """The proxy decides on one request. What a script sends after a GET never reaches the server."""
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        host = b"fhir.st-burgundy.internal:%d" % server.getsockname()[1]
+        net.raw(b"GET http://" + host + b"/Patient/1001 HTTP/1.1\r\nContent-Length: 0\r\n",
+                after=b"POST /MedicationRequest HTTP/1.1\r\nHost: " + host + b"\r\n\r\n")
+        received = server.accept()[0].makefile("rb").read()
+    assert received.startswith(b"GET /Patient/1001 HTTP/1.1\r\n") and b"POST" not in received
+
+
+@proves("AUDIT", "other")
+def test_the_log_shows_what_a_script_asked_a_server_for(net):
+    """Not only that it connected: an auditor can see whose record a script read."""
+    net.script(net.harness.session(), f"{net.fhir}/Patient/1001?id={VALID_ID}")
+    [entry] = [e for e in entries(net.harness.audit_path) if e.get("tool") == "net.connect"]
+    assert entry["args"] == {"host": "fhir.st-burgundy.internal", "port": int(net.fhir.rpartition(":")[2]),
+                             "method": "GET", "path": "/Patient/1001?id=[REDACTED:il_national_id]"}
 
 
 @proves("P3.3", "deny")
@@ -253,6 +297,7 @@ def test_a_session_that_took_the_sandbox_down_runs_no_more_scripts(net):
     assert harness.call(other, "run_script", code="print(1)")[1]["result"]["status"] == 503  # it is still restarting
     harness.gw.sandbox = runner
     assert harness.denied_by(one, "run_script", code="print(1)") == ["SANDBOX"]
+    assert harness.denied_by(one, "no_such_tool") == ["DEFAULT"]
     assert harness.denied_by(other, "run_script", code="print(1)") == []
 
 
@@ -262,6 +307,13 @@ def test_a_script_that_prints_too_much_loses_only_the_beginning(net):
     _, body = net.harness.call(net.harness.session(), "run_script", code=code)
     printed = body["result"]["body"]["stdout"]
     assert len(printed) == sandbox.LIMIT and printed.endswith("a\ufffd the end")
+
+
+def test_a_script_that_cannot_start_is_not_a_crash(net):
+    """Python takes no NUL character on its command line. The agent hears about it and may try again."""
+    sid = net.harness.session()
+    assert "null byte" in net.harness.call(sid, "run_script", code="print(1)\0")[1]["result"]["body"]["error"]
+    assert net.harness.call(sid, "run_script", code="print(1)")[1]["result"]["body"]["stdout"] == "1\n"
 
 
 @proves("SANDBOX", "other")
@@ -312,11 +364,13 @@ def test_proxy_fails_closed_when_the_pdp_is_unreachable(net):
 
 @proves("EGRESS", "deny")
 def test_the_proxy_reads_requests_strictly():
-    """Host is rewritten to the host that was decided on; ambiguous requests are refused, not repaired."""
-    host, port, sent = parse_request(b"GET http://labs.st-burgundy.internal/r?q=1 HTTP/1.1\r\n"
-                                     b"Host: fhir.st-burgundy.internal\r\n"
-                                     b"Proxy-Authorization: Basic eDp4\r\nAccept: */*\r\n\r\n")
-    assert (host, port) == ("labs.st-burgundy.internal", 80)
+    """Host is rewritten to the host that was decided on, headers that could make it another request are dropped, and
+    ambiguous requests are refused, not repaired."""
+    asked, sent = parse_request(b"GET http://labs.st-burgundy.internal/r?q=1 HTTP/1.1\r\n"
+                                b"Host: fhir.st-burgundy.internal\r\nX-HTTP-Method-Override: POST\r\n"
+                                b"Connection: Upgrade\r\nUpgrade: h2c\r\n"
+                                b"Proxy-Authorization: Basic eDp4\r\nAccept: */*\r\n\r\n")
+    assert asked == {"host": "labs.st-burgundy.internal", "port": 80, "method": "GET", "path": "/r?q=1"}
     assert sent == b"GET /r?q=1 HTTP/1.1\r\nHost: labs.st-burgundy.internal\r\nAccept: */*\r\nConnection: close\r\n\r\n"
     for bad in (b"GET /relative HTTP/1.1\r\n\r\n", b"GET ftp://labs.st-burgundy.internal/ HTTP/1.1\r\n\r\n",
                 b"CONNECT labs.st-burgundy.internal HTTP/1.1\r\n\r\n",

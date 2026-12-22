@@ -1,5 +1,5 @@
 {
-  "ir_version": 3,
+  "ir_version": 4,
   "compiler": "policyc/1",
   "source": {
     "file": "policies/hospital.md",
@@ -10,7 +10,7 @@
   },
   "catalog": {
     "file": "catalog/hospital.json",
-    "sha256": "e91d42fb2883006cc11533179103681a6a2340ce8a44f3d198626bfb7d9ecfa9",
+    "sha256": "467e9df49215ca7ee60c8cd23acde56388172cc33e45ced210221d6acb128ab8",
     "name": "St. Burgundy Hospital (synthetic)"
   },
   "agents": [
@@ -65,6 +65,9 @@
         "patient_id",
         "drug",
         "dose"
+      ],
+      "served_by": [
+        "fhir.st-burgundy.internal"
       ]
     },
     "send_message": {
@@ -89,7 +92,8 @@
         "url"
       ],
       "host_arg": "url",
-      "host_arg_is_url": true
+      "host_arg_is_url": true,
+      "method": "GET"
     },
     "run_script": {
       "kind": "exec",
@@ -102,9 +106,12 @@
       "kind": "network",
       "args": [
         "host",
-        "port"
+        "port",
+        "method",
+        "path"
       ],
       "host_arg": "host",
+      "method_arg": "method",
       "via": "egress-proxy"
     }
   },
@@ -236,6 +243,12 @@
         "tools": [
           "prescribe_medication"
         ],
+        "hosts": {
+          "fhir.st-burgundy.internal": [
+            "GET",
+            "HEAD"
+          ]
+        },
         "agents": [
           "*"
         ],
@@ -251,7 +264,9 @@
           "from": "a `physician` completed step-up authentication for that exact prescription within the last 5 minutes"
         }
       ],
-      "assumptions": []
+      "assumptions": [
+        "fhir.st-burgundy.internal does the same over HTTP; any request to it but GET or HEAD counts as this call"
+      ]
     },
     {
       "id": "P3.1",

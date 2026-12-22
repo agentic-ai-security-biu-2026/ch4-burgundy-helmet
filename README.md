@@ -39,7 +39,7 @@ Four policies, seven sentences. Each sentence compiles to one control.
 |---|---|---|
 | P1.1 | Agents must not read patient fields labeled `PII` outside business hours (Sunday–Thursday 07:00–19:00, Asia/Jerusalem) unless the session has an active `break_glass` flag. | PEP (record tool, `http_fetch`) + egress proxy: the FHIR server serves the same records |
 | P1.2 | An agent that has read or received patient fields labeled `PII` in any session since its memory was last wiped must not send messages, write logs, run scripts or connect to the network outside business hours (…) unless the session has an active `break_glass` flag. | PEP + egress proxy: the PEP remembers what each agent has seen, across sessions and restarts |
-| P2 | No agent may call `prescribe_medication` unless a `physician` completed step-up authentication for that exact prescription within the last 5 minutes. | PEP: the step-up is bound to the exact call and works once |
+| P2 | No agent may call `prescribe_medication` unless a `physician` completed step-up authentication for that exact prescription within the last 5 minutes. | PEP: the step-up is bound to the exact call and works once + egress proxy: a script may only read from the record server |
 | P3.1 | Patient national ID numbers must never appear in messages to the `research` agent or in logs. | PEP + audit redaction: plain, split or encoded IDs |
 | P3.2 | Messages to the `research` agent may contain only the closed-list fields `sex`, `age_band`, `hba1c_band` and `eligible`; free text is denied. | PEP: every value must be on the catalog's list |
 | P3.3 | The `research` agent must not read patient fields labeled `PII`. | PEP + egress proxy |
@@ -64,13 +64,13 @@ cd ch4-burgundy-helmet
 ```bash
 python3 -m policyc compile policies/hospital.md --catalog catalog/hospital.json --out build
 python3 -m policyc explain    # every control back in plain English, from the IR alone, next to its clause
-python3 -m policyc prove      # 165 tests generated from the IR: every condition on and off, at its edges
+python3 -m policyc prove      # 172 tests generated from the IR: every condition on and off, at its edges
 ```
 
 **2. Test** (allow and deny for every control through the live gateway, the proxy, the audit chain):
 
 ```bash
-pip install pytest && python3 -m pytest      # 248 passed, 6 xfailed (the xfails are documented gaps)
+pip install pytest && python3 -m pytest      # 259 passed, 6 xfailed (the xfails are documented gaps)
 ```
 
 **3. Run the harness and the attack demo:**

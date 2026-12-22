@@ -1,7 +1,7 @@
 """Policy enforcement point (PEP): the only door between agents and their tools.
 
 Data plane (agent token):   POST /tools/call            {"session", "tool", "args"}
-Egress proxy (proxy token): POST /pdp/decide            {"tool", "args", "key"}
+Egress proxy (proxy token): POST /pdp/decide            {"tool": "net.connect", "args", "key"}
 Control plane (admin token, i.e. the hospital IdP / on-call staff, never the agent):
     POST /admin/sessions                   {"agent"}                       -> {"session"}
     POST /admin/sessions/<id>/step-up      {"role", "user"[, "tool", "args"]}  (with tool+args: bound to that call)
@@ -177,7 +177,7 @@ class Gateway:
             elif session is None:
                 d = Decision(False, [{"control": "SESSION", "reason": "not from the running script of a live session"
                                       if via_proxy else "unknown or ended session"}])
-            elif session.scripts_off and spec["kind"] == "exec":
+            elif session.scripts_off and spec.get("kind") == "exec":
                 d = Decision(False, [{"control": "SANDBOX", "reason": "a script of this session took the sandbox "
                                                                        "down"}])
             else:
@@ -317,6 +317,15 @@ class _Handler(BaseHTTPRequestHandler):
         self._send(404, {"error": "not_found"})
 
     def do_POST(self) -> None:  # noqa: N802
+        try:
+            self._answer()
+        except OSError:  # the client is gone, or the log cannot be written: nobody to tell
+            raise
+        except Exception as e:  # not even a bug of ours may let a call go by without an answer and an entry
+            self._reject(500, f"internal error ({type(e).__name__})")
+            raise
+
+    def _answer(self) -> None:
         try:
             n = int(self.headers.get("Content-Length") or 0)
             if not 0 <= n <= MAX_BODY:

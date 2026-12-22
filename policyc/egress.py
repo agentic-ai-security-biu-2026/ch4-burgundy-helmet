@@ -1,14 +1,14 @@
-"""Egress proxy: the only route out of the script sandbox (enforces P1 and P4 at the network layer).
+"""Egress proxy: the only route out of the script sandbox (enforces P1 to P4 at the network layer).
 
 The sandbox container sits on an internal network with no default route, so a
 script's only way to reach any host is this HTTP proxy (CONNECT for TLS,
 absolute-URI requests for plain HTTP). For every connection the proxy asks the
-PEP's decision endpoint about the pseudo-tool `net.connect`, so the decision
-and its audit entry come from the same compiled controls as every other tool
-call. The proxy password in a script's environment is a key that the PEP made
-for that one run; the proxy passes it on, and the PEP refuses a connection that
-does not hold the key of the script that is running. If the PEP cannot be
-reached the connection is refused as well (fail closed).
+PEP's decision endpoint about the pseudo-tool `net.connect` (host, port, method
+and path), so the decision and its audit entry come from the same compiled
+controls as every other tool call. The proxy password in a script's environment
+is a key that the PEP made for that one run; the proxy passes it on, and the PEP
+refuses a connection that does not hold the key of the script that is running.
+If the PEP cannot be reached the connection is refused as well (fail closed).
 """
 from __future__ import annotations
 
@@ -31,14 +31,16 @@ MAX_HEAD = 64 * 1024
 _REQUEST_LINE = re.compile(r"([A-Z]+) ([!-~]+) (HTTP/1\.[01])")
 _HEADER = re.compile(r"[\w!#$%&'*+.^`|~-]+:[\t -~\x80-\xff]*", re.ASCII)
 _CREDENTIALS = re.compile(rb"\r\nproxy-authorization:[ \t]*basic[ \t]+([\w+/=]+)[ \t]*\r\n", re.I)
+# Not passed on: what is meant for the proxy, and what could turn the request into another one than was decided on.
+_DROPPED = ("host:", "connection:", "proxy-", "upgrade:", "x-http-method", "x-method-override:")
 
-Decider = Callable[[str, int, str], dict]
+Decider = Callable[[dict, str], dict]  # (arguments of net.connect, key of the script) -> verdict
 
 
 def pdp_client(pdp_url: str, token: str) -> Decider:
     """Ask the PEP's /pdp/decide endpoint; any failure is a deny."""
-    def decide(host: str, port: int, key: str) -> dict:
-        payload = {"tool": "net.connect", "args": {"host": host, "port": port}, "key": key}
+    def decide(args: dict, key: str) -> dict:
+        payload = {"tool": "net.connect", "args": args, "key": key}
         req = urllib.request.Request(pdp_url.rstrip("/") + "/pdp/decide", data=json.dumps(payload).encode(),
                                      method="POST", headers={"Content-Type": "application/json",
                                                              "Authorization": f"Bearer {token}"})
@@ -55,8 +57,8 @@ def pdp_client(pdp_url: str, token: str) -> Decider:
     return decide
 
 
-def parse_request(head: bytes) -> tuple[str, int, bytes | None]:
-    """(host, port, request to forward) of a proxy request; there is nothing to forward for CONNECT.
+def parse_request(head: bytes) -> tuple[dict, bytes | None]:
+    """What a proxy request asks for, as the arguments of `net.connect`, and the request to forward (none for CONNECT).
 
     The Host header is rewritten to the host the PEP decides on (RFC 9112, 3.2.2).
     """
@@ -67,16 +69,16 @@ def parse_request(head: bytes) -> tuple[str, int, bytes | None]:
     method, target, version = m.groups()
     if method == "CONNECT":
         host, _, port = target.rpartition(":")
-        return host.lower().strip("[]"), int(port), None
+        return {"host": host.lower().strip("[]"), "port": int(port), "method": method, "path": ""}, None
     url = urlsplit(target)
     if url.scheme != "http" or not url.hostname:
         raise ValueError("only CONNECT or absolute http:// URLs")
     host, port = url.hostname, url.port or 80
     path = (url.path or "/") + (f"?{url.query}" if url.query else "")
-    kept = [h for h in lines[1:] if not h.lower().startswith(("host:", "connection:", "proxy-"))]
+    kept = [h for h in lines[1:] if not h.lower().startswith(_DROPPED)]
     request = [f"{method} {path} {version}", f"Host: {host}" + (f":{port}" if port != 80 else ""), *kept,
                "Connection: close", "", ""]
-    return host, port, "\r\n".join(request).encode("latin-1")
+    return ({"host": host, "port": port, "method": method, "path": path}, "\r\n".join(request).encode("latin-1"))
 
 
 def script_key(head: bytes) -> str:
@@ -100,12 +102,13 @@ class _Handler(socketserver.StreamRequestHandler):
                 return
             head += line
         try:
-            host, port, request = parse_request(head)
+            args, request = parse_request(head)
         except ValueError as e:
             return self._reply(400, {"ok": False, "error": f"bad proxy request: {e}"})
-        verdict = self.server.decide(host, port, script_key(head))
+        verdict = self.server.decide(args, script_key(head))
         if not verdict.get("ok"):
             return self._reply(403, verdict)
+        host, port = args["host"], args["port"]
         try:
             upstream = socket.create_connection((self.server.resolve(host), port), timeout=10)
         except OSError as e:
@@ -115,9 +118,11 @@ class _Handler(socketserver.StreamRequestHandler):
                 self.wfile.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
             else:
                 upstream.sendall(request)
-            self._pipe(upstream)
+            self._pipe(upstream, answer_only=args["method"] in ("GET", "HEAD"))
 
-    def _pipe(self, upstream: socket.socket) -> None:
+    def _pipe(self, upstream: socket.socket, answer_only: bool) -> None:
+        """Pass on what both sides send. After a GET or HEAD the script has nothing more to say: the rest could be
+        a second request, which nobody decided on."""
         client = self.connection
         while True:
             ready, _, broken = select.select([client, upstream], [], [client, upstream], 60)
@@ -125,7 +130,7 @@ class _Handler(socketserver.StreamRequestHandler):
                 return
             for src in ready:
                 data = src.recv(65536)
-                if not data:
+                if not data or (answer_only and src is client):
                     return
                 (upstream if src is client else client).sendall(data)
 

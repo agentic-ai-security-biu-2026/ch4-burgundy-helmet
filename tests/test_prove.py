@@ -86,6 +86,10 @@ def _altered(artifact: dict):
         assert broken["controls"][by_id[cid]][part][j][key] != value
         broken["controls"][by_id[cid]][part][j][key] = value
         yield f"{cid} with {key}={value}", broken
+    for hosts in ({}, *({"fhir.st-burgundy.internal": ["GET", "HEAD", m]} for m in ("POST", "CONNECT"))):
+        broken = copy.deepcopy(artifact)
+        broken["controls"][by_id["P2"]]["match"]["hosts"] = hosts
+        yield f"P2 with hosts={hosts}", broken
 
 
 @pytest.mark.proves("AUDIT", "other")
@@ -98,8 +102,9 @@ def test_generated_tests_notice_any_condition_that_is_dropped_or_changed(artifac
 def test_the_prove_command_reports_and_fails_on_a_wrong_decision(tmp_path, capsys, monkeypatch):
     assert main(["prove", "--controls", str(ROOT / "build/controls.json"), "--list"]) == 0
     out = capsys.readouterr().out
-    assert "P2    7 calls it must deny, 1 it must let pass: ok" in out and "0 failed" in out
+    assert "P2    9 calls it must deny, 6 it must let pass: ok" in out and "0 failed" in out
     assert "deny  prescribe_medication physician step-up 301s ago" in out
+    assert "deny  net.connect          sends POST to fhir.st-burgundy.internal" in out
     monkeypatch.setattr(prove, "_denied_by", lambda artifact, case: [])  # an enforcer that never denies
     assert main(["prove", "--controls", str(ROOT / "build/controls.json")]) == 1
     assert "P4    6 calls it must deny, 4 it must let pass: FAILED" in capsys.readouterr().out

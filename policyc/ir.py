@@ -3,7 +3,7 @@
 An artifact is plain JSON:
 
     {
-      "ir_version": 3,
+      "ir_version": 4,
       "source":  {"file": ..., "sha256": ..., "lines_skipped": [...]},  # the English policy document
       "catalog": {"file": ..., "sha256": ...},   # tool / data vocabulary
       "agents":  [name, ...],                    # catalog subset the PDP needs
@@ -12,11 +12,13 @@ An artifact is plain JSON:
     }
 
 Every control is a guarded deny: the call is denied when the tool (and agent)
-match, every `when` condition holds, and no `unless` exception holds. Anything
-not denied by a control is allowed if the catalog describes it: an unknown
-agent, tool, argument or message recipient is denied by default. Each condition
-keeps the English span it came from in `from`, so a decision can always be
-traced back to the words of the policy.
+match, every `when` condition holds, and no `unless` exception holds. A request
+to a server that does the same as the tool matches as well: `match` may hold
+`hosts`, {server: [HTTP methods that are not the same as calling the tool]}.
+Anything not denied by a control is allowed if the catalog describes it: an
+unknown agent, tool, argument or message recipient is denied by default. Each
+condition keeps the English span it came from in `from`, so a decision can
+always be traced back to the words of the policy.
 """
 from __future__ import annotations
 
@@ -26,7 +28,7 @@ import re
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-IR_VERSION = 3
+IR_VERSION = 4
 
 # condition type -> required keys (besides "type" and "from")
 WHEN = {
@@ -45,6 +47,7 @@ UNLESS = {
 }
 DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")  # datetime.weekday() order
 _HHMM = re.compile(r"(?:[01]\d|2[0-3]):[0-5]\d|24:00")
+HOST = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*")
 
 
 class IRError(ValueError):
@@ -59,15 +62,25 @@ def _names(v: object) -> bool:
     return isinstance(v, list) and all(map(_text, v))
 
 
-# key of a catalog tool -> whether it holds what the enforcers expect
+# What the catalog says about a tool: every kind needs these keys, and may have those. Any other key would be ignored.
+KINDS: dict[str, tuple[set[str], set[str]]] = {
+    "read": (set(), {"resource", "fields", "fields_arg", "served_by"}),
+    "write": (set(), {"resource", "served_by"}),
+    "message": (set(), {"recipient_arg", "content_arg"}),
+    "log": (set(), {"content_arg"}),
+    "network": ({"host_arg"}, {"host_arg_is_url", "method_arg", "method", "via"}),
+    "exec": ({"code_arg"}, set()),
+}
+# key -> whether it holds what the enforcers expect
 TOOL = {
-    "kind": lambda v: v in ("read", "write", "message", "log", "network", "exec"),
-    "resource": _text,
+    "kind": lambda v: _text(v) and v in KINDS,
     "args": _names,
+    "resource": _text,
     "fields": lambda v: isinstance(v, dict) and all(map(_names, v.values())),  # field -> data labels
-    "served_by": _names,
+    "served_by": lambda v: _names(v) and all(map(HOST.fullmatch, v)),  # servers that do the same over HTTP
     "fields_arg": _text, "recipient_arg": _text, "content_arg": _text, "host_arg": _text, "code_arg": _text,
     "host_arg_is_url": lambda v: isinstance(v, bool),
+    "method_arg": _text, "method": _text,  # the HTTP method: the argument that holds it, or the only one there is
     "via": lambda v: v == "egress-proxy",
 }
 
@@ -111,15 +124,19 @@ def _check_conditions(cid: str, conds: object, allowed: dict[str, set[str]], whe
 
 
 def check_catalog(catalog: dict) -> None:
-    """Raise IRError unless the agents and tools of a catalog (or an artifact) are well-formed. A misspelt key or
-    a text in place of a list would otherwise take a tool out of a control without a word."""
+    """Raise IRError unless the agents and tools of a catalog (or an artifact) are well-formed. A misspelt key, a
+    key of another kind of tool, or a text in place of a list would take a tool out of a control without a word."""
     tools = catalog.get("tools")
-    if not _names(catalog.get("agents")) or not isinstance(tools, dict) or not tools:
+    if not (_names(catalog.get("agents")) and isinstance(tools, dict) and tools
+            and all(isinstance(spec, dict) for spec in tools.values())):
         raise IRError("the catalog needs a list of agents and a description of every tool")
     for name, spec in tools.items():
-        for key in sorted({"kind", "args", *spec}):
+        needs, may_have = KINDS.get(str(spec.get("kind")), (set(), set(spec)))
+        for key in sorted({"kind", "args"} | needs | set(spec)):
             if key not in TOOL or not TOOL[key](spec.get(key)):
                 raise IRError(f"tool {name!r}: {key!r} is missing, misspelt or malformed ({spec.get(key)!r})")
+        if ignored := sorted(set(spec) - {"kind", "args"} - needs - may_have):
+            raise IRError(f"tool {name!r}: {ignored} would be ignored for a tool of kind {spec['kind']!r}")
         if unknown := sorted({v for k, v in spec.items() if k.endswith("_arg")} - set(spec["args"])):
             raise IRError(f"tool {name!r} does not declare its argument(s) {unknown}")
 
@@ -140,6 +157,9 @@ def validate(artifact: dict) -> dict:
         match_tools = ctl.get("match", {}).get("tools")
         if not match_tools or any(t not in tools for t in match_tools):
             raise IRError(f"{cid}: match.tools must name catalog tools, got {match_tools!r}")
+        hosts = ctl["match"].get("hosts", {})
+        if not isinstance(hosts, dict) or not all(HOST.fullmatch(h) and _names(m) for h, m in hosts.items()):
+            raise IRError(f"{cid}: match.hosts must map servers to lists of methods, got {hosts!r}")
         _check_conditions(cid, ctl.get("when"), WHEN, "when")
         _check_conditions(cid, ctl.get("unless"), UNLESS, "unless")
     if not seen:

@@ -1,12 +1,12 @@
 """Policy decision point (PDP): evaluates one tool call against compiled controls.
 
-Semantics (see policyc/ir.py): a control denies when its tool and agent match,
-every `when` condition holds and no `unless` exception holds. Denies override
-everything. Agents, tools, arguments and message recipients that the catalog
-does not describe are denied by default, and so are URLs that another parser
-could read differently. Session facts (step-ups, flags, approvals, what the
-agent has seen) come only from the trusted control plane and the PEP itself,
-never from the agent's request.
+Semantics (see policyc/ir.py): a control denies when its tool (or a server that
+does the same) and agent match, every `when` condition holds and no `unless`
+exception holds. Denies override everything. Agents, tools, arguments and
+message recipients that the catalog does not describe are denied by default,
+and so are URLs that another parser could read differently. Session facts
+(step-ups, flags, approvals, what the agent has seen) come only from the
+trusted control plane and the PEP itself, never from the agent's request.
 """
 from __future__ import annotations
 
@@ -18,7 +18,6 @@ from zoneinfo import ZoneInfo
 from . import ir
 from .detectors import scan
 
-_HOST = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*")
 # Parsers disagree about userinfo, backslashes, spaces and a '?' or '#' right after the host, so none may appear.
 _URL = re.compile(r"https?://(?P<host>[a-z0-9.-]+)(?::\d{1,5})?(?:/[!-\[\]-~]*)?", re.I | re.A)
 
@@ -61,7 +60,7 @@ def _host(spec: dict, args: dict) -> str | None:
         url = _URL.fullmatch(value)
         value = url["host"] if url else ""
     host = value.lower().rstrip(".")
-    return host if _HOST.fullmatch(host) else None
+    return host if ir.HOST.fullmatch(host) else None
 
 
 def _requested_fields(spec: dict, args: dict) -> tuple[list[str], str]:
@@ -223,6 +222,18 @@ def _unless(c: dict, tool: str, args: dict, session: Session, now: float) -> tup
     raise ValueError(f"unknown exception {kind!r}")
 
 
+def _about(match: dict, tool: str, spec: dict, args: dict) -> list[str] | None:
+    """None if a control is not about this call. It is if it names the tool, or if the call is a request to a
+    server that does the same as that tool; in a tunnel (CONNECT) nobody can tell, so that counts as well."""
+    if tool in match["tools"]:
+        return []
+    host = _host(spec, args)
+    method = args.get(spec["method_arg"]) if "method_arg" in spec else spec.get("method")
+    if host not in match.get("hosts", {}) or method in match["hosts"][host]:
+        return None
+    return [f"a {str(method)[:20]!r} request to {host} can do the same as {' or '.join(match['tools'])}"]
+
+
 def decide(artifact: dict, tool: str, args: object, session: Session, now: float) -> Decision:
     spec = artifact["tools"].get(tool)
     if spec is None:
@@ -236,9 +247,9 @@ def decide(artifact: dict, tool: str, args: object, session: Session, now: float
     denials, exceptions, consume = [], [], []
     for ctl in artifact["controls"]:
         agents = ctl["match"].get("agents", ["*"])
-        if tool not in ctl["match"]["tools"] or ("*" not in agents and session.agent not in agents):
+        reasons = _about(ctl["match"], tool, spec, args)
+        if reasons is None or ("*" not in agents and session.agent not in agents):
             continue
-        reasons = []
         for c in ctl["when"]:
             holds, why = _when(c, spec, args, session, now)
             if not holds:

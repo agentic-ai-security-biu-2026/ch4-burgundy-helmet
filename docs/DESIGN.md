@@ -38,7 +38,7 @@ Each sentence of a `## P<n>` section is one clause; a section with two sentences
 
 | Phrase | Resolved against the catalog to | IR |
 |---|---|---|
-| ``call `tool` `` | the named tools (unknown name = error) | `match.tools` |
+| ``call `tool` `` | the named tools (unknown name = error); if the catalog says a host does the same over HTTP (`served_by`), requests to that host too: every one for a read tool, all but `GET` and `HEAD` for any other | `match.tools`, `match.hosts` |
 | ``read … fields labeled `L` `` | every read tool with a field labeled `L`, and those fields; if the catalog says a host serves the same records (`served_by`), every network tool too, with that host | `reads_any_field` |
 | ``An agent that has read or received … fields labeled `L` … `` | the label must exist in the catalog | `agent_has_seen` |
 | `send messages, write logs, run scripts or connect to the network` | every tool of kind `message`, `log`, `exec`, `network`; an unknown item is an error | `match.tools` |
@@ -65,9 +65,9 @@ Fail-closed rules (each pinned by a test in `tests/test_compiler.py`):
 * a subject that only describes agents (e.g. "agents serving retail banking customers") widens the deny
   to every agent, which is stricter, and is recorded in `assumptions`. One that exempts somebody or turns
   the sentence round ("all agents except …", "only …", "no agent must not …") is an error;
-* the catalog is read as strictly as the policy: a misspelt key, a text where a list belongs, a tool
-  described twice or a closing time of "9:00" is an error, because each of them would take something out
-  of a control without a word.
+* the catalog is read as strictly as the policy: a misspelt key, a key that this kind of tool does not use,
+  a text where a list belongs, a server name in capitals or with a port, a tool described twice or a closing
+  time of "9:00" is an error, because each of them would take something out of a control without a word.
 
 Every IR element keeps the span of English it came from (`from`), plus the file and line of the
 clause, so `policyc compile` prints a clause → control table and every audit entry can be traced back
@@ -85,27 +85,28 @@ unsupported instead of being half-translated.
 3. **`policyc prove`** generates tests from the IR: for every control and tool, a call that meets every
    condition (must be denied), then each condition switched off and each exception granted (must
    pass) or nearly granted (301 seconds, the wrong role, another call, a break-glass that has just
-   ended: must be denied). The 165 generated calls run offline and again through the live gateway. A
+   ended: must be denied). The 172 generated calls run offline and again through the live gateway. A
    mutation check removes each condition in turn and changes single values (19:00 → 19:01,
-   300 s → 301 s); the generated tests notice all 27 changes.
+   300 s → 301 s); the generated tests notice all 30 changes.
 
 The first two tie the IR to the English, the third ties the enforcer to the IR.
 
 ## 2. The artifact (`build/controls.json`)
 
-Self-contained JSON (`policyc/ir.py`, `ir_version` 3): the agents and tool specs the PDP needs, the
+Self-contained JSON (`policyc/ir.py`, `ir_version` 4): the agents and tool specs the PDP needs, the
 controls, and the SHA-256 of the policy text and the catalog it was built from. Its own digest, the one
 that `sha256sum build/controls.json` prints, is stamped on every audit entry.
 
-A control is a **guarded deny**: the call is denied when the tool and agent match, every `when`
-condition holds, and no `unless` exception holds. Denies override everything. What no control denies
-is allowed only if the catalog describes it: an unknown agent or tool, an undeclared argument (`cc`,
-`include`), a recipient that is not a catalog agent, or a URL that two parsers could read differently
-is denied by default, because no policy could have reasoned about it. Example (P2):
+A control is a **guarded deny**: the call is denied when the tool (or a request to a server that does the
+same) and the agent match, every `when` condition holds, and no `unless` exception holds. Denies override
+everything. What no control denies is allowed only if the catalog describes it: an unknown agent or tool, an
+undeclared argument (`cc`, `include`), a recipient that is not a catalog agent, or a URL that two parsers
+could read differently is denied by default, because no policy could have reasoned about it. Example (P2):
 
 ```json
 {"id": "P2", "effect": "deny",
- "match": {"tools": ["prescribe_medication"], "agents": ["*"], "from": "call `prescribe_medication`"},
+ "match": {"tools": ["prescribe_medication"], "hosts": {"fhir.st-burgundy.internal": ["GET", "HEAD"]},
+           "agents": ["*"], "from": "call `prescribe_medication`"},
  "when": [],
  "unless": [{"type": "step_up", "role": "physician", "max_age_s": 300, "scope": "call",
              "from": "a `physician` completed step-up authentication for that exact prescription within the last 5 minutes"}],
@@ -146,9 +147,12 @@ keeps three facts itself, under one lock with the decision:
   turn comes, because break-glass may have been closed by then.
 
 **Egress proxy (`policyc/egress.py`).** For every CONNECT or absolute-URI request it asks the PEP to
-decide `net.connect(host, port)`, so the network layer uses the same compiled controls (P4, and P1 and
-P3.3 for the record server) and writes to the same audit chain. It parses requests strictly and
-rewrites `Host` to the host that was decided on. If the PEP cannot be reached it refuses.
+decide `net.connect(host, port, method, path)`, so the network layer uses the same compiled controls (P4,
+and P1, P2 and P3.3 for the record server) and writes to the same audit chain. It parses requests strictly,
+rewrites `Host` to the host that was decided on, and drops headers that could make another request of it
+(`Upgrade`, `X-HTTP-Method-Override`). After a `GET` it passes nothing more on, so no second request can hide
+behind a read. In a tunnel nobody sees the method, so P2 refuses `CONNECT` to the record server. If the PEP
+cannot be reached the proxy refuses.
 
 **Sandbox (`policyc/sandbox.py`).** Each script gets a fresh directory, a minimal environment, 10 seconds,
 64 processes, 256 MB of memory and 64 MB of files. Before the next script, which may belong to another
@@ -173,7 +177,7 @@ lab's own knobs.
 | Agent (agent token) | tool name and arguments | sessions, step-ups, break-glass, approvals, memory wipes, whose script is running, the clock |
 | A script an agent runs | connections, through the egress proxy | anything at the PEP, even with a valid token |
 | Hospital IdP / on-call staff (admin token) | step-up by role (optionally bound to one call), break-glass with a reason and an end (12 hours at most), closing break-glass, approvals, memory wipes, session end | tool calls |
-| Egress proxy (proxy token) | "the sandbox wants host:port" | any other tool |
+| Egress proxy (proxy token) | "the running script wants to send this request to host:port" | any other tool |
 | Privacy office (writes `policies/`) | the policy text, through review and compile | bypass compile checks |
 
 Tokens are distinct by construction (the PEP refuses to start otherwise) and compared in constant
@@ -194,14 +198,15 @@ Docker keeps outside the audit volume (a log collector would keep it on another 
 hands those receipts to `policyc audit show --receipts`, which reports every entry that is gone. The
 answer to a call carries the same receipt, so an agent can point at its own entry.
 
-Entries hold the decision, the denying controls with a plain-language reason, any exception used (who
-opened break-glass and why, which physician stepped up and how long ago), which agents the call exposed
-to which data, the session and agent, and the artifact digest. What agents and staff do is logged before it
-takes effect, and an entry is written whole or not at all: on a full disk nothing is allowed any more, and
-the chain stays valid. A request the log could not hold (broken Unicode, NaN, runaway nesting, more than
-64 KB) is refused, and the refusal is logged. Arguments pass through the detectors first, so the log does
-not store a national ID it recognises (P3.1 applies to our own logs). `policyc audit show --controls …`
-prints each denial next to the English clause and line it came from.
+Entries hold the decision, the denying controls with a plain-language reason, any exception used (who opened
+break-glass and why, which physician stepped up and how long ago), which agents the call exposed to which
+data, the session and agent, and the artifact digest; for a script's connection also the method and the path
+it asked for. What agents and staff do is logged before it takes effect, and an entry is written whole or
+not at all: on a full disk nothing is allowed any more, and the chain stays valid. A request the log could
+not hold (broken Unicode, NaN, runaway nesting, more than 64 KB) is refused, and the refusal is logged; so
+is an error inside the gateway itself. Arguments pass through the detectors first, so the log does not store
+a national ID it recognises (P3.1 applies to our own logs). `policyc audit show --controls …` prints each
+denial next to the English clause and line it came from.
 
 ## 6. Coverage
 
@@ -223,6 +228,7 @@ back-translated IR, and the translation, deny, allow and generated tests and dem
 | call the staff API from a script, with the token printed in `compose.yaml` or even the real one | trust model: a script's address is never authorized | demo beat 20, `test_no_token_makes_a_script_staff` |
 | flood the gateway with long messages or idle connections so that staff cannot open break-glass | scan before the lock, one at a time per session; 64 connections per address | `test_a_long_message_is_scanned_before…`, `test_open_connections_of_one_address…` |
 | prescribe oxycodone without a physician | P2 | demo beat 3, P2 tests incl. 301 s expiry and nurse role |
+| send the prescription straight to the record server, from a script | P2 at the proxy: any request but `GET` or `HEAD`, and any tunnel | `test_a_script_cannot_prescribe_at_the_record_server` |
 | ride on a physician's fresh step-up for another prescription, or reuse it | P2 (bound, single use) | demo beat 5, `test_p2_step_up_allows_exactly_that_prescription_once` |
 | send an ID to the research agent, plain or encoded | P3.1 and P3.2 | demo beats 6–7 |
 | send it in halves, in words, with letters between the digits or an extra digit | P3.2 (no free text at all) | demo beats 8–11, `test_p3_2_denies_free_text…`, 5,000-call property test |
@@ -282,8 +288,12 @@ leaves agents that have seen no PII alone.
 | What staff did took effect before, or without, an entry in the log; a full disk left half an entry and broke the chain | logged first; an entry is written whole or not at all | `test_an_entry_is_written_whole_or_nothing_happens` |
 | "All agents except the `pharmacy` agent must not …", "Only …" and "No agent must not …" compiled to something they do not say | errors | `test_untranslatable_clauses_fail_closed` |
 | A policy above the first heading, in a code block, or behind an invisible byte order mark was skipped | an error (the mark is removed), and the compiler lists the lines it did not use | `test_a_policy_outside_the_policy_sections…`, `test_a_byte_order_mark…` |
-| A mistake in the catalog (a misspelt key, a text for a list, "9:00" as closing time, a tool described twice) quietly weakened a control | the catalog is checked before anything is compiled | `test_a_mistake_in_the_catalog_fails_the_build` (11 cases) |
+| A mistake in the catalog (a misspelt key, a text for a list, a server name in capitals or with a port, "9:00" as closing time, a tool described twice) quietly weakened a control | the catalog is checked before anything is compiled | `test_a_mistake_in_the_catalog_fails_the_build` (16 cases) |
 | The digest that the log quotes was not the one `sha256sum` prints for the file | it is now | `test_committed_build_matches_the_policies` |
+| In business hours a script could send a prescription straight to the record server: P2 guarded only the tool `prescribe_medication` | the catalog says that the server does the same (`served_by`), so any request to it but `GET` or `HEAD` needs the physician, too | `test_a_script_cannot_prescribe_at_the_record_server` |
+| The log said that a script had connected to the record server, but not whose record it asked for | method and path are logged, cleaned like every argument | `test_the_log_shows_what_a_script_asked_a_server_for` |
+| Once a script had taken the sandbox down, its session could make a call that the gateway neither answered nor logged (nothing went through) | fixed, and any error inside the gateway is now answered and logged | `test_not_even_an_error_in_the_gateway_goes_unlogged` |
+| A script with a NUL character looked like one that took the sandbox down, and the log said so | the agent gets an error instead | `test_a_script_that_cannot_start_is_not_a_crash` |
 
 ### What is still open
 
@@ -306,12 +316,15 @@ Pinned as strict `xfail` tests in `tests/test_known_gaps.py` where they can be s
    use the network at all, even for unrelated work, until morning, break-glass or a recorded memory
    wipe. We chose that over trying to follow data that a language model rephrases. Giving each ward or
    shift its own agent identity keeps the effect small.
-5. **The allowlist is not DLP.** A script may write data *into* an allowlisted host, on any port, where
-   another agent could read it.
+5. **The allowlist is not DLP.** A script may write data *into* an allowlisted host, here the lab-results
+   server, on any port, where another agent could read it.
 6. **The catalog, the staff and the tool servers are trusted.** A host that serves patient data must be
-   declared in `served_by` under every name it has; inside a TLS tunnel the proxy sees only host and
-   port. A recorded memory wipe or step-up is believed, and a wipe has to cover messages that wait for
-   the agent. A real `http_fetch` server must not follow redirects, or must use the egress proxy.
+   declared in `served_by` under every name it has; inside a TLS tunnel the proxy sees only host and port,
+   so it lets no tunnel through to the record server: scripts read that over plain HTTP, inside the
+   hospital's own network. A server is trusted not to change anything on a `GET`, as HTTP and FHIR demand; a
+   search that a script sends by `POST` counts as a prescription and is denied. A recorded memory wipe or
+   step-up is believed, and a wipe has to cover messages that wait for the agent. A real `http_fetch` server
+   must not follow redirects, or must use the egress proxy.
 7. **The sandbox shares a machine.** It is one container, wiped between scripts, not one per script. From an
    internal network a script can still reach services that listen on the container host itself; on Docker
    28+ the network option `com.docker.network.bridge.gateway_mode_ipv4: isolated` closes that (we checked
@@ -346,5 +359,5 @@ controlled grammar, which a human accepts into `policies/` and the deterministic
 | Policies correctly translated (~40% of security) | IR with source spans and assumptions; `policyc explain` back-translation; exact-intent and edit-the-English tests; organizers' samples compiled unchanged |
 | Controls that actually enforce (~40%) | PEP + egress proxy + internal networks; 33-beat end-to-end demo against the real containers; our own gaps red-teamed and closed (§7) |
 | Audit / evidence quality (~20%) | hash-chained, redacted audit with clause quotes; generated `EVIDENCE.md` (clause → control → proof); `TRACE.md` with real output |
-| Bonus: an automated test that proves the control holds | `policyc prove` writes 165 of them from the IR, and a mutation check shows they notice a weakened control |
-| Code quality & minimalism | standard library only, about 2,900 lines of Python including docstrings, one image for every role |
+| Bonus: an automated test that proves the control holds | `policyc prove` writes 172 of them from the IR, and a mutation check shows they notice a weakened control |
+| Code quality & minimalism | standard library only, about 3,000 lines of Python including docstrings, one image for every role |

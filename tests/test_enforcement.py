@@ -10,6 +10,7 @@ from datetime import datetime
 from email.message import Message
 from http.client import HTTPConnection
 from io import BytesIO
+from unittest.mock import Mock
 from urllib.error import HTTPError, URLError
 
 import pytest
@@ -673,6 +674,17 @@ def test_a_request_the_log_could_not_hold_is_refused(harness):
     for message in ("\ud800", float("nan"), deep, ["x"] * 5000):
         assert harness.call(sid, "write_log", message=message)[0] == 400
     assert [e["event"] for e in entries(harness.audit_path)] == ["session.create"] + ["request.reject"] * 4
+
+
+@proves("AUDIT", "other")
+def test_not_even_an_error_in_the_gateway_goes_unlogged(harness, monkeypatch):
+    """If a call breaks the gateway itself, nothing is forwarded, the agent gets an answer and the log an entry."""
+    monkeypatch.setattr(harness.gw, "_forward", Mock())
+    monkeypatch.setattr(pep, "decide", Mock(side_effect=KeyError("kind")))
+    monkeypatch.setattr(harness.server, "handle_error", Mock())  # the traceback, for the operator
+    code, body = harness.call(harness.session(), "write_log", message="hi")
+    assert code == 500 and not body["ok"] and not harness.gw._forward.called
+    assert entries(harness.audit_path)[-1]["reason"] == "internal error (KeyError)"
 
 
 @proves("AUDIT", "other")

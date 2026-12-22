@@ -176,6 +176,7 @@ class _Clause:
         self.when: list[dict] = []
         self.unless: list[dict] = []
         self.assumptions: list[str] = []
+        self.hosts: dict[str, list[str]] = {}  # see `match` in policyc/ir.py
         self.match_from = ""
 
     def fail(self, message: str) -> CompileError:
@@ -209,7 +210,8 @@ class _Clause:
             "text": self.text,
             "source": {"file": self.source, "line": self.line},
             "effect": "deny",
-            "match": {"tools": sorted(tools), "agents": agents, "from": self.match_from},
+            "match": {"tools": sorted(tools), **({"hosts": self.hosts} if self.hosts else {}), "agents": agents,
+                      "from": self.match_from},
             "when": self.when,
             "unless": self.unless,
             "assumptions": self.assumptions,
@@ -334,11 +336,11 @@ class _Clause:
         if not tools or leftover:
             raise self.fail(f"cannot read tool selection {text!r}")
         self.match_from = text
-        return sorted(set(tools))
+        return self.also_over_http(sorted(set(tools)))
 
     def call_target(self, obj: str) -> list[str]:
         if _TOOL_LIST.fullmatch(obj):
-            return self.known_tools(_TICK.findall(obj))
+            return self.also_over_http(self.known_tools(_TICK.findall(obj)))
         if _EXTERNAL.fullmatch(obj):
             allow = self.catalog.get("egress_allowlist")
             if not allow:
@@ -346,6 +348,18 @@ class _Clause:
             self.when.append({"type": "host_not_in", "hosts": sorted(allow), "from": obj})
             return self.kind("network")
         raise self.fail(f"cannot interpret call target {obj!r}")
+
+    def also_over_http(self, tools: list[str]) -> list[str]:
+        """Calling a tool includes doing the same at its server directly: any request to the server of a read tool,
+        and to that of any other tool every request that is not plainly a read."""
+        for t in tools:
+            harmless = [] if self.tools[t]["kind"] == "read" else ["GET", "HEAD"]
+            for host in self.tools[t].get("served_by", []):
+                self.hosts[host] = [m for m in self.hosts.get(host, harmless) if m in harmless]
+        for host, harmless in self.hosts.items():
+            self.assumptions.append(f"{host} does the same over HTTP; any request to it"
+                                    f"{' but ' + ' or '.join(harmless) if harmless else ''} counts as this call")
+        return tools
 
     def labeled(self, obj: str) -> tuple[str, list[str], list[str]]:
         """Resolve "fields labeled `L`" to (label, read tools, fields) or fail."""

@@ -84,7 +84,10 @@ def sentence(c: dict) -> str:
     """One English sentence for a control, built only from the IR."""
     agents = c["match"]["agents"]
     who = "any agent" if "*" in agents else " or ".join(f"the `{a}` agent" for a in agents)
-    text = f"Deny {_tools(c['match']['tools'])} for {who}"
+    text = f"Deny {_tools(c['match']['tools'])}"
+    for host, harmless in c["match"].get("hosts", {}).items():
+        text += f", or any request{' but ' + ' or '.join(harmless) if harmless else ''} to {host},"
+    text += f" for {who}"
     if c["when"]:
         text += " when " + " and ".join(when_text(x) for x in c["when"])
     if c["unless"]:

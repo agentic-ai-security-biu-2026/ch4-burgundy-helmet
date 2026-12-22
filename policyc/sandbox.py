@@ -75,6 +75,8 @@ def run_code(code: str, key: str, proxy: str, timeout: float = 10) -> dict:
                                timeout=timeout)
         except subprocess.TimeoutExpired:
             return {"exit": None, "error": f"timed out after {timeout}s"}
+        except ValueError as e:  # a NUL character: hanging up would look as if the script had taken us down
+            return {"exit": None, "error": str(e)}
         return {"exit": p.returncode, "stdout": _tail(out), "stderr": _tail(err)}
 
 
