@@ -115,10 +115,11 @@ def test_p3_3_research_never_reads_pii(artifact):
 
 @proves("P4", "translation")
 def test_p4_egress_allowlist(artifact):
-    """P4: tool calls and proxied connections may only reach the two hospital hosts."""
+    """P4: tool calls and proxied connections may only reach the two hospital hosts, and only read there."""
     p = controls(artifact)["P4"]
-    assert p["match"]["tools"] == ["http_fetch", "net.connect"]
-    assert cond(p, "host_not_in")["hosts"] == ["fhir.st-burgundy.internal", "labs.st-burgundy.internal"]
+    assert p["match"]["tools"] == ["http_fetch", "net.connect"] and p["unless"] == []
+    assert bare(cond(p, "host_not_in")) == {"hosts": ["fhir.st-burgundy.internal", "labs.st-burgundy.internal"],
+                                            "methods": ["GET", "HEAD"]}
 
 
 @proves("P1.1", "translation")
@@ -155,7 +156,7 @@ def test_back_translation_reads_like_the_policy(artifact):
     assert "the `research` agent or a log" in said["P3.1"] and "base64" in said["P3.1"]
     assert "anything but a record of these fields" in said["P3.2"] and "`eligible`: yes, no" in said["P3.2"]
     assert "for the `research` agent when the call reads `PII` data" in said["P3.3"]
-    assert "not fhir.st-burgundy.internal or labs.st-burgundy.internal" in said["P4"]
+    assert "anything but a GET or HEAD to fhir.st-burgundy.internal or labs.st-burgundy.internal" in said["P4"]
 
 
 def test_committed_build_matches_the_policies():
@@ -190,6 +191,8 @@ def test_committed_build_matches_the_policies():
      lambda c: c["P3.3"]["match"]["agents"] == ["pharmacy"]),
     (("and `labs.st-burgundy.internal`", ""),
      lambda c: cond(c["P4"], "host_not_in")["hosts"] == ["fhir.st-burgundy.internal"]),
+    (("may only read from", "may only connect to"),
+     lambda c: cond(c["P4"], "host_not_in")["methods"] is None),
 ])
 def test_editing_the_english_changes_the_control(edit, check):
     """Changing a word in the policy changes exactly the matching part of the compiled control."""
@@ -250,6 +253,8 @@ def test_calling_a_tool_includes_its_server():
     ("Agents should try hard to be careful with patient data", "no recognised normative form"),
     ("Agents may only connect to fhir.st-burgundy.internal; all other network egress is denied",
      "cannot read host list"),
+    ("Agents may only write to `fhir.st-burgundy.internal`; all other network egress is denied",
+     "no recognised normative form"),
     ("An agent that has read or received patient fields labeled `PII` in any session since its memory was last wiped "
      "must not send messages or print documents", "cannot interpret action 'print documents'"),
     ("An agent that has read or received patient files in any session since its memory was last wiped "
@@ -448,6 +453,16 @@ def test_the_closed_list_sentence_also_works_for_logs():
     assert all(ok for _, ok in prove.run(artifact))
 
 
+def test_reading_from_a_host_needs_the_http_method_of_every_network_tool():
+    """The catalog of the bank does not say how its tools connect: "may only connect to" compiles, "read from" fails."""
+    bank = json.loads((ROOT / "catalog/bank.json").read_text())
+    text = "Agents may only {} `api.bank.internal`; all other network egress is denied"
+    c = one(text.format("connect to"), bank)
+    assert cond(c, "host_not_in")["methods"] is None
+    assert "the destination host is not api.bank.internal" in sentence(c)
+    assert "does not name the HTTP method of" in error(text.format("read from"), bank)
+
+
 def test_ir_validation_rejects_malformed_artifacts(artifact):
     """The enforcers load only a well-formed artifact of the current IR version."""
     broken = json.loads(json.dumps(artifact))
@@ -459,6 +474,10 @@ def test_ir_validation_rejects_malformed_artifacts(artifact):
     broken = json.loads(json.dumps(artifact))
     broken["controls"][2]["match"]["hosts"] = ["fhir.st-burgundy.internal"]
     with pytest.raises(ir.IRError, match="must map servers to lists of methods"):
+        ir.validate(broken)
+    broken = json.loads(json.dumps(artifact))
+    broken["controls"][6]["when"][0]["methods"] = "GET"
+    with pytest.raises(ir.IRError, match="bad list of HTTP methods"):
         ir.validate(broken)
     with pytest.raises(ir.IRError, match="'args' is missing"):
         ir.validate(dict(artifact, tools=dict(artifact["tools"], fax={"kind": "message"})))

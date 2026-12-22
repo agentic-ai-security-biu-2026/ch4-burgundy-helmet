@@ -3,7 +3,7 @@
 An artifact is plain JSON:
 
     {
-      "ir_version": 4,
+      "ir_version": 5,
       "source":  {"file": ..., "sha256": ..., "lines_skipped": [...]},  # the English policy document
       "catalog": {"file": ..., "sha256": ...},   # tool / data vocabulary
       "agents":  [name, ...],                    # catalog subset the PDP needs
@@ -28,7 +28,7 @@ import re
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-IR_VERSION = 4
+IR_VERSION = 5
 
 # condition type -> required keys (besides "type" and "from")
 WHEN = {
@@ -38,7 +38,7 @@ WHEN = {
     "sink_in": {"sinks"},
     "content_matches": {"detector"},
     "outside_closed_lists": {"fields"},                # fields: {name: [allowed values]}; anything else holds
-    "host_not_in": {"hosts"},
+    "host_not_in": {"hosts", "methods"},               # methods: the only HTTP ones allowed there; None: all are
 }
 UNLESS = {
     "step_up": {"role", "max_age_s", "scope"},  # scope: "session" (any call) or "call" (this exact call, once)
@@ -119,6 +119,8 @@ def _check_conditions(cid: str, conds: object, allowed: dict[str, set[str]], whe
                 raise IRError(f"{cid}: bad business hours {c['days']} {c['start']}-{c['end']}")
         if c["type"] == "outside_closed_lists" and not all(map(_names, c["fields"].values())):
             raise IRError(f"{cid}: a closed list must be a list of texts")
+        if c["type"] == "host_not_in" and not (c["methods"] is None or _names(c["methods"])):
+            raise IRError(f"{cid}: bad list of HTTP methods {c['methods']!r}")
         if c["type"] == "step_up" and c["scope"] not in ("session", "call"):
             raise IRError(f"{cid}: bad step_up scope {c['scope']!r}")
 

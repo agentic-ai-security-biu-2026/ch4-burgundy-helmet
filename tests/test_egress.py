@@ -163,7 +163,7 @@ def test_a_script_cannot_prescribe_at_the_record_server(net):
     assert b'"control": "P2"' in net.raw(b"CONNECT " + host + b" HTTP/1.1\r\n")
     assert _Origin.hits == []
     assert b"resourceType" in net.raw(b"GET http://" + host + b"/Patient/1001 HTTP/1.1\r\n")
-    assert b"resourceType" in net.raw(b"POST " + net.labs.encode() + b"/Observation HTTP/1.1\r\n")
+    assert b'"control": "P2"' not in net.raw(b"POST " + net.labs.encode() + b"/Observation HTTP/1.1\r\n")
     harness.clock.now = TUESDAY_NIGHT
     sid = harness.session()
     harness.admin(sid, "flags", flag="break_glass", by="dr.levi", reason="ER", ttl_s=600)
@@ -171,7 +171,21 @@ def test_a_script_cannot_prescribe_at_the_record_server(net):
     assert "blocked 403" in out and '"control": "P2"' in out
 
 
+@proves("P4", "deny")
+@proves("P4", "allow")
+def test_a_script_cannot_leave_data_at_a_server_it_may_read_from(net):
+    """The two listed servers are for reading. What a script of one agent wrote there, a script of another could
+    read: a way around P3 for a patient's ID. A tunnel is refused as well, since it hides what it carries."""
+    harness = net.harness
+    out = net.script(harness.session(), f"{net.labs}/Observation", data=VALID_ID.encode())
+    assert "blocked 403" in out and '"control": "P4"' in out and "not a GET or HEAD" in out
+    assert b'"control": "P4"' in net.raw(b"CONNECT " + net.labs[7:].encode() + b" HTTP/1.1\r\n")
+    assert _Origin.hits == []
+    assert '"resourceType"' in net.script(harness.session("research"), f"{net.labs}/Observation/7")
+
+
 @proves("P2", "deny")
+@proves("P4", "deny")
 def test_a_second_request_cannot_hide_behind_a_read(net):
     """The proxy decides on one request. What a script sends after a GET never reaches the server."""
     with socket.create_server(("127.0.0.1", 0)) as server:

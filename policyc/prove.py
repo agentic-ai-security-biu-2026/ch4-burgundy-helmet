@@ -46,8 +46,10 @@ def _moment(c: dict, day: str, hhmm: str, minutes: int = 0) -> dict:
     return {"at": (monday + timedelta(days=ir.DAYS.index(day), hours=hour, minutes=minute + minutes)).timestamp()}
 
 
-def _to_host(spec: dict, host: str) -> dict:
-    return {"args": {spec["host_arg"]: f"http://{host}/" if spec.get("host_arg_is_url") else host}}
+def _request(spec: dict, host: str, method: str | None = "GET") -> dict:
+    """The arguments of a request to a host; some tools leave no choice of the HTTP method."""
+    args = {spec["host_arg"]: f"http://{host}/" if spec.get("host_arg_is_url") else host}
+    return {"args": args | ({spec["method_arg"]: method} if "method_arg" in spec else {})}
 
 
 def _condition(c: dict, spec: dict, agents: list[str]) -> tuple[list[Edit], list[Edit]]:
@@ -64,10 +66,15 @@ def _condition(c: dict, spec: dict, agents: list[str]) -> tuple[list[Edit], list
         asks = {f: (f"asks for {f}", {"args": {spec["fields_arg"]: [f]}}) for f in spec["fields"]}
         return ([asks[f] for f in c["fields"] if f in asks] + [("names no fields", {})],
                 [asks[f] for f in asks if f not in c["fields"]])
-    if kind in ("reads_any_field", "host_not_in"):
-        listed = [(f"connects to {h}", _to_host(spec, h)) for h in c["hosts"]]
-        other = [(f"connects to {ELSEWHERE}", _to_host(spec, ELSEWHERE))]
-        return (listed, other) if kind == "reads_any_field" else (other, listed)
+    if kind == "reads_any_field":
+        return ([(f"connects to {h}", _request(spec, h)) for h in c["hosts"]],
+                [(f"connects to {ELSEWHERE}", _request(spec, ELSEWHERE))])
+    if kind == "host_not_in":
+        methods = ("GET", "HEAD", "POST", "CONNECT") if "method_arg" in spec else (spec.get("method"),)
+        listed = [(m, (f"sends {m or 'a request'} to {h}", _request(spec, h, m))) for h in c["hosts"] for m in methods]
+        good = c["methods"] or methods
+        return ([(f"connects to {ELSEWHERE}", _request(spec, ELSEWHERE))] + [e for m, e in listed if m not in good],
+                [e for m, e in listed if m in good])
     if kind == "agent_has_seen":
         return [(f"the agent has seen {c['label']}", {"seen": (c["label"],)})], [
             ("the agent has seen nothing", {"seen": ()})]
@@ -133,10 +140,9 @@ def _requests(ctl: dict, artifact: dict, agent: str) -> Iterator[Case]:
             base = Case(ctl["id"], tool, agent, {a: "x" for a in spec["args"]})
             holding = [_condition(c, spec, artifact["agents"])[0][0][1] for c in ctl["when"]]
             for method in ("POST", "CONNECT", *harmless) if "method_arg" in spec else (spec.get("method"),):
-                chosen = {"args": {spec["method_arg"]: method}} if "method_arg" in spec else {}
                 yield _variant(base, f"sends {method} to {host}", method not in harmless, *holding,
-                               _to_host(spec, host), chosen)
-            yield _variant(base, f"sends a request to {ELSEWHERE}", False, *holding, _to_host(spec, ELSEWHERE))
+                               _request(spec, host, method))
+            yield _variant(base, f"sends a request to {ELSEWHERE}", False, *holding, _request(spec, ELSEWHERE))
 
 
 def cases(artifact: dict) -> Iterator[Case]:
@@ -149,7 +155,7 @@ def cases(artifact: dict) -> Iterator[Case]:
             if spec.get("recipient_arg"):
                 args[spec["recipient_arg"]] = agents[0]
             if spec.get("host_arg"):
-                args |= _to_host(spec, ELSEWHERE)["args"]
+                args |= _request(spec, ELSEWHERE)["args"]
             base = Case(ctl["id"], tool, guarded[0], args)
             when = [_condition(c, spec, agents) for c in ctl["when"]]
             holding = [on[0][1] for on, _ in when]

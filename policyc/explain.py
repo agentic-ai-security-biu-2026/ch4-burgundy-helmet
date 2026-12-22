@@ -61,7 +61,10 @@ def when_text(c: dict) -> str:
         what = describe(c["detector"])
         return f"the arguments contain {'an' if what[0].lower() in 'aeiou' else 'a'} {what}"
     if kind == "host_not_in":
-        return f"the destination host is not {' or '.join(c['hosts'])}"
+        hosts = " or ".join(c["hosts"])
+        if c["methods"]:
+            return f"the request is anything but a {' or '.join(c['methods'])} to {hosts}"
+        return f"the destination host is not {hosts}"
     return f"{kind} {c}"
 
 

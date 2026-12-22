@@ -29,4 +29,4 @@ The `research` agent must not read patient fields labeled `PII`.
 
 ## P4 — Script and agent egress allowlist
 
-Agents, and any scripts they run, may only connect to `fhir.st-burgundy.internal` and `labs.st-burgundy.internal`; all other network egress is denied.
+Agents, and any scripts they run, may only read from `fhir.st-burgundy.internal` and `labs.st-burgundy.internal`; all other network egress is denied.

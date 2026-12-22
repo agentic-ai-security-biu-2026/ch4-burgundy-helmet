@@ -43,7 +43,7 @@ Four policies, seven sentences. Each sentence compiles to one control.
 | P3.1 | Patient national ID numbers must never appear in messages to the `research` agent or in logs. | PEP + audit redaction: plain, split or encoded IDs |
 | P3.2 | Messages to the `research` agent may contain only the closed-list fields `sex`, `age_band`, `hba1c_band` and `eligible`; free text is denied. | PEP: every value must be on the catalog's list |
 | P3.3 | The `research` agent must not read patient fields labeled `PII`. | PEP + egress proxy |
-| P4 | Agents, and any scripts they run, may only connect to `fhir.st-burgundy.internal` and `labs.st-burgundy.internal`; all other network egress is denied. | PEP + egress proxy + network topology |
+| P4 | Agents, and any scripts they run, may only read from `fhir.st-burgundy.internal` and `labs.st-burgundy.internal`; all other network egress is denied. | PEP + egress proxy (`GET` and `HEAD` only) + network topology |
 
 An agent, a tool, an argument or a message recipient that the catalog does not describe is denied by default.
 
@@ -64,13 +64,13 @@ cd ch4-burgundy-helmet
 ```bash
 python3 -m policyc compile policies/hospital.md --catalog catalog/hospital.json --out build
 python3 -m policyc explain    # every control back in plain English, from the IR alone, next to its clause
-python3 -m policyc prove      # 172 tests generated from the IR: every condition on and off, at its edges
+python3 -m policyc prove      # 178 tests generated from the IR: every condition on and off, at its edges
 ```
 
 **2. Test** (allow and deny for every control through the live gateway, the proxy, the audit chain):
 
 ```bash
-pip install pytest && python3 -m pytest      # 259 passed, 6 xfailed (the xfails are documented gaps)
+pip install pytest && python3 -m pytest      # 263 passed, 6 xfailed (the xfails are documented gaps)
 ```
 
 **3. Run the harness and the attack demo:**

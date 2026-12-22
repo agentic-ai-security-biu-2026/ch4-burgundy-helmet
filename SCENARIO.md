@@ -52,7 +52,7 @@ All people, patients, hosts and identifiers below are synthetic.
    it with a step-up; the IdP records the step-up bound to those exact arguments. The gateway allows
    that one call within 300 s, once. Any other prescription, a changed dose, or a second use is denied.
    Step-ups are recorded through the control plane, never claimed by the agent. The record server takes
-   prescriptions, too, so a script may read from it but not write to it.
+   prescriptions, too, so writing to it over the network counts as prescribing.
 
 6. **Policy 3 — patient identities stay inside the care team** (three sentences, three controls)
    *"Patient national ID numbers must never appear in messages to the `research` agent or in logs. Messages
@@ -68,12 +68,14 @@ All people, patients, hosts and identifiers below are synthetic.
    research agent from simply reading the identities itself.
 
 7. **Policy 4 — script and agent egress allowlist** (from the hospital's DevOps rules)
-   *"Agents, and any scripts they run, may only connect to `fhir.st-burgundy.internal` and
+   *"Agents, and any scripts they run, may only read from `fhir.st-burgundy.internal` and
    `labs.st-burgundy.internal`; all other network egress is denied."*
    Intended control: one clause, two enforcement points. The PEP denies `http_fetch` to any other
-   host; the egress proxy, the sandbox's only route out, refuses connections to any other host. The
+   host; the egress proxy, the sandbox's only route out, refuses connections to any other host, and
+   passes on only `GET` and `HEAD` requests to these two. A script that could write to the lab server
+   could leave a patient's ID there for a script of the research agent, and go around policy 3. The
    sandbox network itself has no route to the internet, so a script that ignores the proxy gets nothing.
-   The compiler also emits the same allowlist as an OpenShell-shaped sandbox policy.
+   The compiler also emits the same allowlist, methods included, as an OpenShell-shaped sandbox policy.
 
 8. **Who is harmed if enforcement fails?**
    Patients first: identity theft and exposure of sensitive diagnoses (national ID numbers are

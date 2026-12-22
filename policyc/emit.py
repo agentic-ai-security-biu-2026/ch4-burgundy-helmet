@@ -9,7 +9,7 @@ from . import ir
 
 def openshell_yaml(artifact: dict) -> str | None:
     """OpenShell-shaped sandbox boundary (pattern H) for every egress allowlist on net.connect."""
-    allow = [(h, c["id"]) for c in artifact["controls"] if "net.connect" in c["match"]["tools"]
+    allow = [(h, c["id"], cond["methods"]) for c in artifact["controls"] if "net.connect" in c["match"]["tools"]
              for cond in c["when"] if cond["type"] == "host_not_in" for h in cond["hosts"]]
     if not allow:
         return None
@@ -17,7 +17,8 @@ def openshell_yaml(artifact: dict) -> str | None:
              "# OpenShell-shaped sandbox boundary; in this harness the same list is enforced",
              "# by the policyc egress proxy. Do not edit by hand.",
              "sandbox:", "  egress:", "    default: deny", "    allow:"]
-    lines += [f"      - host: {h}  # {cid}" for h, cid in allow]
+    for host, cid, methods in allow:
+        lines += [f"      - host: {host}  # {cid}", *([f"        methods: {json.dumps(methods)}"] if methods else [])]
     return "\n".join(lines) + "\n"
 
 

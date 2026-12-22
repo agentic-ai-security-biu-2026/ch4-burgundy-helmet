@@ -4,7 +4,7 @@ The compiler accepts a small controlled-English grammar (see docs/DESIGN.md):
 
     <subject> must not | may not | must never | never <predicate> [unless|without <exception>]
     No agent may <predicate> [unless|without <exception>]
-    <subject> may only connect to <hosts>; all other network egress is denied
+    <subject> may only connect to | read from <hosts>; all other network egress is denied
     <destination> may contain only the closed-list fields <fields>; free text is denied
     <tools> require <approval> before execution
 
@@ -113,9 +113,10 @@ def normalize(text: str) -> str:
 
 # --- grammar ------------------------------------------------------------------
 
+_READS = ["GET", "HEAD"]  # the HTTP methods that only read
 _TICK = re.compile(r"`([^`]+)`")
 _ALLOWLIST = re.compile(
-    r"(?P<subj>.+?) may only connect to (?P<hosts>.+?)\s*[;,]\s*"
+    r"(?P<subj>.+?) may only (?P<verb>connect to|read from) (?P<hosts>.+?)\s*[;,]\s*"
     r"all other (?:network )?(?:egress|connections?) (?:is|are) denied", re.I)
 _CLOSED_LISTS = re.compile(
     r"(?P<sinks>.+?) may (?:contain only|only contain) the closed-list fields? (?P<fields>.+?)\s*[;,]\s*"
@@ -187,8 +188,8 @@ class _Clause:
         s = self.text
         if m := _ALLOWLIST.fullmatch(s):
             agents = self.subject(m["subj"])
-            tools = self.allowlist(m["hosts"])
-            self.match_from = f"{m['subj'].strip()} may only connect"
+            tools = self.allowlist(m["verb"], m["hosts"])
+            self.match_from = f"{m['subj'].strip()} may only {m['verb']}"
         elif m := _CLOSED_LISTS.fullmatch(s):
             agents = ["*"]
             tools = self.closed_lists(m["sinks"], m["fields"])
@@ -202,8 +203,8 @@ class _Clause:
             agents, tools = self.prohibition(m["subj"], m["pred"])
         else:
             raise self.fail("no recognised normative form (expected 'must not', 'may not', 'never', "
-                            "'No agent may', 'may only connect to ...', 'may contain only the closed-list fields "
-                            "...' or 'require ... before execution')")
+                            "'No agent may', 'may only connect to ...', 'may only read from ...', "
+                            "'may contain only the closed-list fields ...' or 'require ... before execution')")
         return {
             "id": self.id,
             "title": self.title,
@@ -269,7 +270,7 @@ class _Clause:
             self.exception(exc)
         return agents, tools
 
-    def allowlist(self, hosts_text: str) -> list[str]:
+    def allowlist(self, verb: str, hosts_text: str) -> list[str]:
         hosts = _TICK.findall(hosts_text)
         leftover = re.sub(r"`[^`]+`|,|\band\b|\bor\b|\s", "", hosts_text)
         if not hosts or leftover:
@@ -277,10 +278,17 @@ class _Clause:
         for h in hosts:
             if not _HOST.fullmatch(h.lower()):
                 raise self.fail(f"{h!r} is not a host name")
-        self.when.append({"type": "host_not_in", "hosts": sorted({h.lower() for h in hosts}),
-                          "from": f"may only connect to {hosts_text}"})
+        tools, methods = self.kind("network"), None
+        if verb.lower() == "read from":
+            if silent := [t for t in tools if not self.tools[t].keys() & {"method", "method_arg"}]:
+                raise self.fail(f"the catalog does not name the HTTP method of {silent}")
+            methods = list(_READS)
+            self.assumptions.append("only GET and HEAD requests count as reading; a tunnel (CONNECT) hides what it "
+                                    "carries, so it does not")
+        self.when.append({"type": "host_not_in", "hosts": sorted({h.lower() for h in hosts}), "methods": methods,
+                          "from": f"may only {verb} {hosts_text}"})
         self.assumptions.append("any port on an allowlisted host is allowed (the policy names hosts, not ports)")
-        return self.kind("network")
+        return tools
 
     def closed_lists(self, sinks_text: str, fields_text: str) -> list[str]:
         names = _TICK.findall(fields_text)
@@ -345,7 +353,7 @@ class _Clause:
             allow = self.catalog.get("egress_allowlist")
             if not allow:
                 raise self.fail("'external' needs an egress_allowlist in the catalog")
-            self.when.append({"type": "host_not_in", "hosts": sorted(allow), "from": obj})
+            self.when.append({"type": "host_not_in", "hosts": sorted(allow), "methods": None, "from": obj})
             return self.kind("network")
         raise self.fail(f"cannot interpret call target {obj!r}")
 
@@ -353,7 +361,7 @@ class _Clause:
         """Calling a tool includes doing the same at its server directly: any request to the server of a read tool,
         and to that of any other tool every request that is not plainly a read."""
         for t in tools:
-            harmless = [] if self.tools[t]["kind"] == "read" else ["GET", "HEAD"]
+            harmless = [] if self.tools[t]["kind"] == "read" else _READS
             for host in self.tools[t].get("served_by", []):
                 self.hosts[host] = [m for m in self.hosts.get(host, harmless) if m in harmless]
         for host, harmless in self.hosts.items():

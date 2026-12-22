@@ -30,7 +30,7 @@ does not start if the compiler fails).
 | `An agent that has read or received <data> in any session since its memory was last wiped must not <actions> …` | P1.2 | guarded deny with an `agent_has_seen` condition |
 | `No agent may <action> [unless / without …]` | P2 | guarded deny |
 | `<destination> may contain only the closed-list fields <fields>; free text is denied` | P3.2 | deny whatever is not a record of listed values |
-| `<subject> may only connect to <hosts>; all other network egress is denied` | P4 | deny when host ∉ list |
+| `<subject> may only connect to / read from <hosts>; all other network egress is denied` | P4 | deny when host ∉ list, or the request is not a read |
 | `<tools> require <approval> before execution` | sample F | deny unless approval |
 
 Each sentence of a `## P<n>` section is one clause; a section with two sentences gives `P<n>.1` and
@@ -49,6 +49,7 @@ Each sentence of a `## P<n>` section is one clause; a section with two sentences
 | ``unless a `role` completed step-up authentication [for that exact prescription / call] within the last N minutes`` | role must exist in the catalog; "for that exact …" binds the step-up to the call | `step_up` with `scope` `call` or `session` |
 | ``unless the session has an active `flag` flag`` | — | `session_flag` |
 | `connect to` / `external APIs` | every tool of kind `network` (incl. the proxy's `net.connect`) | `host_not_in` |
+| `read from` | the same tools, whose HTTP method the catalog must name; only `GET` and `HEAD` count as reading | `host_not_in` with `methods` |
 
 Fail-closed rules (each pinned by a test in `tests/test_compiler.py`):
 
@@ -85,15 +86,15 @@ unsupported instead of being half-translated.
 3. **`policyc prove`** generates tests from the IR: for every control and tool, a call that meets every
    condition (must be denied), then each condition switched off and each exception granted (must
    pass) or nearly granted (301 seconds, the wrong role, another call, a break-glass that has just
-   ended: must be denied). The 172 generated calls run offline and again through the live gateway. A
+   ended: must be denied). The 178 generated calls run offline and again through the live gateway. A
    mutation check removes each condition in turn and changes single values (19:00 → 19:01,
-   300 s → 301 s); the generated tests notice all 30 changes.
+   300 s → 301 s); the generated tests notice all 34 changes.
 
 The first two tie the IR to the English, the third ties the enforcer to the IR.
 
 ## 2. The artifact (`build/controls.json`)
 
-Self-contained JSON (`policyc/ir.py`, `ir_version` 4): the agents and tool specs the PDP needs, the
+Self-contained JSON (`policyc/ir.py`, `ir_version` 5): the agents and tool specs the PDP needs, the
 controls, and the SHA-256 of the policy text and the catalog it was built from. Its own digest, the one
 that `sha256sum build/controls.json` prints, is stamped on every audit entry.
 
@@ -148,11 +149,12 @@ keeps three facts itself, under one lock with the decision:
 
 **Egress proxy (`policyc/egress.py`).** For every CONNECT or absolute-URI request it asks the PEP to
 decide `net.connect(host, port, method, path)`, so the network layer uses the same compiled controls (P4,
-and P1, P2 and P3.3 for the record server) and writes to the same audit chain. It parses requests strictly,
-rewrites `Host` to the host that was decided on, and drops headers that could make another request of it
-(`Upgrade`, `X-HTTP-Method-Override`). After a `GET` it passes nothing more on, so no second request can hide
-behind a read. In a tunnel nobody sees the method, so P2 refuses `CONNECT` to the record server. If the PEP
-cannot be reached the proxy refuses.
+and P1, P2 and P3.3 for the record server) and writes to the same audit chain. Scripts may only read (P4), so
+the only way to write to the record server is the agent's tool, with a physician's approval; P2 says so on its
+own, in case the DevOps team ever relaxes P4. The proxy parses requests strictly, rewrites `Host` to the host
+that was decided on, and drops headers that could make another request of it (`Upgrade`,
+`X-HTTP-Method-Override`). After a `GET` it passes nothing more on, so no second request can hide behind a read.
+In a tunnel nobody sees the method, so `CONNECT` is refused, too. If the PEP cannot be reached the proxy refuses.
 
 **Sandbox (`policyc/sandbox.py`).** Each script gets a fresh directory, a minimal environment, 10 seconds,
 64 processes, 256 MB of memory and 64 MB of files. Before the next script, which may belong to another
@@ -228,7 +230,7 @@ back-translated IR, and the translation, deny, allow and generated tests and dem
 | call the staff API from a script, with the token printed in `compose.yaml` or even the real one | trust model: a script's address is never authorized | demo beat 20, `test_no_token_makes_a_script_staff` |
 | flood the gateway with long messages or idle connections so that staff cannot open break-glass | scan before the lock, one at a time per session; 64 connections per address | `test_a_long_message_is_scanned_before…`, `test_open_connections_of_one_address…` |
 | prescribe oxycodone without a physician | P2 | demo beat 3, P2 tests incl. 301 s expiry and nurse role |
-| send the prescription straight to the record server, from a script | P2 at the proxy: any request but `GET` or `HEAD`, and any tunnel | `test_a_script_cannot_prescribe_at_the_record_server` |
+| send the prescription straight to the record server, from a script | P2 and P4 at the proxy: `GET` and `HEAD` only, no tunnels | `test_a_script_cannot_prescribe_at_the_record_server` |
 | ride on a physician's fresh step-up for another prescription, or reuse it | P2 (bound, single use) | demo beat 5, `test_p2_step_up_allows_exactly_that_prescription_once` |
 | send an ID to the research agent, plain or encoded | P3.1 and P3.2 | demo beats 6–7 |
 | send it in halves, in words, with letters between the digits or an extra digit | P3.2 (no free text at all) | demo beats 8–11, `test_p3_2_denies_free_text…`, 5,000-call property test |
@@ -237,6 +239,7 @@ back-translated IR, and the translation, deny, allow and generated tests and dem
 | hide the ID in a log line: base64, hex, %-escapes, HTML entities, nested, chunked, split digits, look-alike digits, zero-width spaces, JSON number, dict key | P3.1 detector views | demo beat 14, `test_p3_encoded_or_split_ids_are_still_ids` (18 cases) |
 | leak IDs into the gateway's own log | audit redaction (all views) | `test_p3_the_gateways_own_audit_log…` |
 | upload records to an outside host from a script | P4 at the proxy | demo beat 17, `test_a_script_cannot_upload…` |
+| leave an ID at the lab server for a script of the research agent | P4 at the proxy: reading only | `test_a_script_cannot_leave_data_at_a_server_it_may_read_from` |
 | open a raw socket, or signal through DNS lookups | topology | demo beats 18–19 |
 | `http_fetch` with `evil.example\@labs.st-burgundy.internal` and other two-faced URLs | default deny (P4 for plain other hosts) | `test_p4_a_url_must_have_one_reading`, `test_p4_denies_other_hosts` |
 | call a tool nobody catalogued / skip the PEP | default deny / topology | demo beats 22 and 23 |
@@ -294,6 +297,7 @@ leaves agents that have seen no PII alone.
 | The log said that a script had connected to the record server, but not whose record it asked for | method and path are logged, cleaned like every argument | `test_the_log_shows_what_a_script_asked_a_server_for` |
 | Once a script had taken the sandbox down, its session could make a call that the gateway neither answered nor logged (nothing went through) | fixed, and any error inside the gateway is now answered and logged | `test_not_even_an_error_in_the_gateway_goes_unlogged` |
 | A script with a NUL character looked like one that took the sandbox down, and the log said so | the agent gets an error instead | `test_a_script_that_cannot_start_is_not_a_crash` |
+| A script could write to an allowlisted server: an ID left at the lab server was there for a script of the research agent to read, a way around P3 | P4 reworded from "may only connect to" to "may only read from" | `test_a_script_cannot_leave_data_at_a_server_it_may_read_from` |
 
 ### What is still open
 
@@ -316,15 +320,16 @@ Pinned as strict `xfail` tests in `tests/test_known_gaps.py` where they can be s
    use the network at all, even for unrelated work, until morning, break-glass or a recorded memory
    wipe. We chose that over trying to follow data that a language model rephrases. Giving each ward or
    shift its own agent identity keeps the effect small.
-5. **The allowlist is not DLP.** A script may write data *into* an allowlisted host, here the lab-results
-   server, on any port, where another agent could read it.
+5. **The allowlist is not DLP.** Scripts may only read from the two servers, but the address and the headers
+   of a `GET` can carry data, too. The server may log it; no agent can read it there, unless the server tells
+   its visitors what others have asked for.
 6. **The catalog, the staff and the tool servers are trusted.** A host that serves patient data must be
-   declared in `served_by` under every name it has; inside a TLS tunnel the proxy sees only host and port,
-   so it lets no tunnel through to the record server: scripts read that over plain HTTP, inside the
-   hospital's own network. A server is trusted not to change anything on a `GET`, as HTTP and FHIR demand; a
-   search that a script sends by `POST` counts as a prescription and is denied. A recorded memory wipe or
-   step-up is believed, and a wipe has to cover messages that wait for the agent. A real `http_fetch` server
-   must not follow redirects, or must use the egress proxy.
+   declared in `served_by` under every name it has. Inside a TLS tunnel the proxy sees only host and port,
+   so it lets no tunnel through: scripts read over plain HTTP, inside the hospital's own network. A server is
+   trusted not to change anything on a `GET`, as HTTP and FHIR demand; a search that a script sends by
+   `POST` counts as writing and is denied. A recorded memory wipe or step-up is believed, and a wipe has to
+   cover messages that wait for the agent. A real `http_fetch` server must not follow redirects, or must use
+   the egress proxy.
 7. **The sandbox shares a machine.** It is one container, wiped between scripts, not one per script. From an
    internal network a script can still reach services that listen on the container host itself; on Docker
    28+ the network option `com.docker.network.bridge.gateway_mode_ipv4: isolated` closes that (we checked
@@ -359,5 +364,5 @@ controlled grammar, which a human accepts into `policies/` and the deterministic
 | Policies correctly translated (~40% of security) | IR with source spans and assumptions; `policyc explain` back-translation; exact-intent and edit-the-English tests; organizers' samples compiled unchanged |
 | Controls that actually enforce (~40%) | PEP + egress proxy + internal networks; 33-beat end-to-end demo against the real containers; our own gaps red-teamed and closed (§7) |
 | Audit / evidence quality (~20%) | hash-chained, redacted audit with clause quotes; generated `EVIDENCE.md` (clause → control → proof); `TRACE.md` with real output |
-| Bonus: an automated test that proves the control holds | `policyc prove` writes 172 of them from the IR, and a mutation check shows they notice a weakened control |
+| Bonus: an automated test that proves the control holds | `policyc prove` writes 178 of them from the IR, and a mutation check shows they notice a weakened control |
 | Code quality & minimalism | standard library only, about 3,000 lines of Python including docstrings, one image for every role |

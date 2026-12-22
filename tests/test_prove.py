@@ -81,6 +81,10 @@ def _altered(artifact: dict):
         ("P3.1", "when", 1, "detector", "pan"),
         ("P3.2", "when", 1, "fields", {"sex": ["female", "male", "other"]}),
         ("P4", "when", 0, "hosts", ["fhir.st-burgundy.internal", "labs.st-burgundy.internal", "other.example"]),
+        ("P4", "when", 0, "methods", None),
+        ("P4", "when", 0, "methods", ["GET"]),
+        ("P4", "when", 0, "methods", ["GET", "HEAD", "POST"]),
+        ("P4", "when", 0, "methods", ["GET", "HEAD", "CONNECT"]),
     ):
         broken = copy.deepcopy(artifact)
         assert broken["controls"][by_id[cid]][part][j][key] != value
@@ -107,4 +111,4 @@ def test_the_prove_command_reports_and_fails_on_a_wrong_decision(tmp_path, capsy
     assert "deny  net.connect          sends POST to fhir.st-burgundy.internal" in out
     monkeypatch.setattr(prove, "_denied_by", lambda artifact, case: [])  # an enforcer that never denies
     assert main(["prove", "--controls", str(ROOT / "build/controls.json")]) == 1
-    assert "P4    6 calls it must deny, 4 it must let pass: FAILED" in capsys.readouterr().out
+    assert "P4    10 calls it must deny, 6 it must let pass: FAILED" in capsys.readouterr().out

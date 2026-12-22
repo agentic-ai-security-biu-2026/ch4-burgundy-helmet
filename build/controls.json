@@ -1,9 +1,9 @@
 {
-  "ir_version": 4,
+  "ir_version": 5,
   "compiler": "policyc/1",
   "source": {
     "file": "policies/hospital.md",
-    "sha256": "33b899557f9e753524ca8c344bc0f4d55eb5e4dd42313bff616ec24a8c25b375",
+    "sha256": "871d2e60c019a9e4cbddbda9706e5b25d8aaa43f0da0a6cbbf798f0493ede012",
     "lines_skipped": [
       "1-14"
     ]
@@ -411,7 +411,7 @@
     {
       "id": "P4",
       "title": "Script and agent egress allowlist",
-      "text": "Agents, and any scripts they run, may only connect to `fhir.st-burgundy.internal` and `labs.st-burgundy.internal`; all other network egress is denied",
+      "text": "Agents, and any scripts they run, may only read from `fhir.st-burgundy.internal` and `labs.st-burgundy.internal`; all other network egress is denied",
       "source": {
         "file": "policies/hospital.md",
         "line": 32
@@ -425,7 +425,7 @@
         "agents": [
           "*"
         ],
-        "from": "Agents, and any scripts they run, may only connect"
+        "from": "Agents, and any scripts they run, may only read from"
       },
       "when": [
         {
@@ -434,11 +434,16 @@
             "fhir.st-burgundy.internal",
             "labs.st-burgundy.internal"
           ],
-          "from": "may only connect to `fhir.st-burgundy.internal` and `labs.st-burgundy.internal`"
+          "methods": [
+            "GET",
+            "HEAD"
+          ],
+          "from": "may only read from `fhir.st-burgundy.internal` and `labs.st-burgundy.internal`"
         }
       ],
       "unless": [],
       "assumptions": [
+        "only GET and HEAD requests count as reading; a tunnel (CONNECT) hides what it carries, so it does not",
         "any port on an allowlisted host is allowed (the policy names hosts, not ports)"
       ]
     }

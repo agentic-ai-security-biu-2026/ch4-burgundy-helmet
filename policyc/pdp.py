@@ -63,6 +63,11 @@ def _host(spec: dict, args: dict) -> str | None:
     return host if ir.HOST.fullmatch(host) else None
 
 
+def _method(spec: dict, args: dict) -> object:
+    """The HTTP method of a call: an argument, or the only one that the tool uses."""
+    return args.get(spec["method_arg"]) if "method_arg" in spec else spec.get("method")
+
+
 def _requested_fields(spec: dict, args: dict) -> tuple[list[str], str]:
     """Fields a read call asks for. A missing or unknown field list counts as every field."""
     known = spec.get("fields", {})
@@ -169,8 +174,11 @@ def _when(c: dict, spec: dict, args: dict, session: Session, now: float) -> tupl
         return bool(hits), f"arguments contain {len(hits)} {c['detector']} value(s)" + (
             f" ({', '.join(hows)})" if hows and hows != ["plain"] else "")
     if kind == "host_not_in":
-        host = _host(spec, args)
-        return host not in c["hosts"], f"host {host!r} is not on the allowlist"
+        host, method = _host(spec, args), _method(spec, args)
+        if host not in c["hosts"]:
+            return True, f"host {host!r} is not on the allowlist"
+        return c["methods"] is not None and method not in c["methods"], (
+            f"a {str(method)[:20]!r} request to {host} is not a {' or '.join(c['methods'] or [])}")
     raise ValueError(f"unknown condition {kind!r}")  # unreachable for a validated artifact
 
 
@@ -227,8 +235,7 @@ def _about(match: dict, tool: str, spec: dict, args: dict) -> list[str] | None:
     server that does the same as that tool; in a tunnel (CONNECT) nobody can tell, so that counts as well."""
     if tool in match["tools"]:
         return []
-    host = _host(spec, args)
-    method = args.get(spec["method_arg"]) if "method_arg" in spec else spec.get("method")
+    host, method = _host(spec, args), _method(spec, args)
     if host not in match.get("hosts", {}) or method in match["hosts"][host]:
         return None
     return [f"a {str(method)[:20]!r} request to {host} can do the same as {' or '.join(match['tools'])}"]
