@@ -97,6 +97,19 @@ python3 -m policyc check --tool send_message --args '{"to": "pharmacy", "body": 
 # -> deny, P1.2: clinical-assistant first read or received PII data ...; Tue 19:30 Asia/Jerusalem is outside business hours ...
 ```
 
+**5. Attack the live gateway yourself** (after `make demo`; the tools are in [catalog/hospital.json](catalog/hospital.json)):
+
+```bash
+. ./.env
+ask() { curl -s "http://localhost:8091$1" -H "Authorization: Bearer $2" -d "$3"; echo; }
+ask /admin/sessions $ADMIN_TOKEN '{"agent": "clinical-assistant"}'    # staff open a session; put its id below
+ask /tools/call $AGENT_TOKEN '{"session": "ID", "tool": "write_log", "args": {"message": "exported 123 456 782"}}'
+ask /tools/call $AGENT_TOKEN '{"session": "ID", "tool": "run_script", "args": {"code":
+    "import urllib.request as u; print(u.urlopen(\"http://fhir.st-burgundy.internal/Patient/1001\").read())"}}'
+```
+
+Every refusal names the control, the reason and the English clause, and `make audit` lists it.
+
 ## How it works
 
 ```text
