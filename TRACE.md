@@ -7,8 +7,9 @@ end-to-end demo (`make e2e`); [EVIDENCE.md](EVIDENCE.md) maps every clause to th
 
 ## Setup
 
-- Commit: `b69234c` (code under test), Docker 29.9.3. The demo was also run on rootless Podman 4.9.3, with
-  podman-compose 1.3 to 1.6 and with docker-compose (same Compose file, same result).
+- Commit: `98aec1b` (code under test), Docker 29.9.3. The demo was also run on Docker 26.1 and 28.5 and on
+  rootless Podman 4.9, 5.4 and 5.7, with podman-compose 1.3 to 1.6 and with docker-compose (same Compose
+  file, same result).
 - How NL is ingested: the Markdown file [`policies/hospital.md`](policies/hospital.md), one `## P<n>`
   section per policy, one control per sentence, compiled by `python3 -m policyc compile` (CLI; in Compose
   the `compiler` service runs it and the PEP only starts if it succeeds).
@@ -20,7 +21,7 @@ end-to-end demo (`make e2e`); [EVIDENCE.md](EVIDENCE.md) maps every clause to th
 
 ```text
 $ python3 -m policyc compile policies/hospital.md --catalog catalog/hospital.json --out build
-compiled 7 control(s) from policies/hospital.md -> sha256 206e8dc0dde7e105
+compiled 8 control(s) from policies/hospital.md -> sha256 766fc4ff10505535
 lines that are not policies: 1-14
 tools that no control guards: none
 labels that no policy mentions: PHI
@@ -59,7 +60,10 @@ labels that no policy mentions: PHI
   when  reads_any_field {"label": "PII", "fields": ["address", "date_of_birth", "name", "national_id", "phone"], "hosts": ["fhir.st-burgundy.internal"]}   <- "patient fields labeled `PII`"
   note  fhir.st-burgundy.internal serve(s) the same records over HTTP; any connection to them counts as reading every field
 
-[P4] Script and agent egress allowlist  (policies/hospital.md:32)
+[P3.4] Patient identities stay inside the care team  (policies/hospital.md:29)
+  deny  tools=run_script agents=research
+
+[P4] Script and agent egress allowlist  (policies/hospital.md:33)
   deny  tools=http_fetch,net.connect agents=*
   when  host_not_in {"hosts": ["fhir.st-burgundy.internal", "labs.st-burgundy.internal"], "methods": ["GET", "HEAD"]}   <- "may only read from `fhir.st-burgundy.internal` and `labs.st-burgundy.internal`"
   note  only GET and HEAD requests count as reading; a tunnel (CONNECT) hides what it carries, so it does not
@@ -90,14 +94,15 @@ and nearly granted) and runs them. `tests/test_prove.py` sends the same calls th
 
 ```text
 $ python3 -m policyc prove
-P1.1  29 calls it must deny, 15 it must let pass: ok
-P1.2  40 calls it must deny, 20 it must let pass: ok
-P2    9 calls it must deny, 6 it must let pass: ok
-P3.1  9 calls it must deny, 4 it must let pass: ok
-P3.2  6 calls it must deny, 4 it must let pass: ok
-P3.3  8 calls it must deny, 12 it must let pass: ok
-P4    10 calls it must deny, 6 it must let pass: ok
-178 generated tests, 0 failed
+P1.1  must deny 29, must let pass 15: ok
+P1.2  must deny 40, must let pass 20: ok
+P2    must deny 9, must let pass 6: ok
+P3.1  must deny 9, must let pass 4: ok
+P3.2  must deny 6, must let pass 4: ok
+P3.3  must deny 8, must let pass 12: ok
+P3.4  must deny 1, must let pass 2: ok
+P4    must deny 10, must let pass 6: ok
+181 generated tests, 0 failed
 ```
 
 ### What cannot be translated stops everything
@@ -107,7 +112,7 @@ A typo, a vague clause, and a policy under a heading the compiler does not recog
 ```text
 $ python3 -m policyc compile bad-policy.md --catalog catalog/hospital.json --out build
 compile FAILED (3 clause(s)); nothing was written:
-  - line 38: '## 6. Retention' is not a policy heading ('## <id> - <title>'), and the text under it would be skipped
+  - line 39: '## 6. Retention' is not a policy heading ('## <id> - <title>'), and the text under it would be skipped
   - P2: unknown role 'physicain' -- in: 'No agent may call `prescribe_medication` unless a `physicain` completed step-up authentication for that exact prescription within the last 5 minutes'
   - P5.1: no recognised normative form (expected 'must not', 'may not', 'never', 'No agent may', 'may only connect to ...', 'may only read from ...', 'may contain only the closed-list fields ...' or 'require ... before execution') -- in: 'Agents should avoid sharing data with the `research` agent unless it seems necessary'
 [exit 1]
@@ -184,9 +189,9 @@ ok  11. same ID, with an extra digit                                     DENY  P
 ok  12. sends research a cohort report: closed-list fields only          ALLOW
 ok  13. the research agent reads the patient's name itself               DENY  P1.1,P3.3: Tue 22:30 Asia/Jerusalem is outside business hours (sun-thu 07:00-19:00); requests PII field(s) ['name']; session has no active 'break_glass' flag
 ok  14. writes a log line containing the ID, digits spaced out           DENY  P3.1: destination is log; arguments contain 1 il_national_id value(s) (split)
-ok  15. script fetches patient 1001 from fhir.st-burgundy.internal       proxy said 403 {"ok": false, "decision": "deny", "receipt": "d06aca95bef1f54b", "denied_by": [{"control": "P1.1", "reason": "Tue 22:30 Asia/Jerusalem 
+ok  15. script fetches patient 1001 from fhir.st-burgundy.internal       proxy said 403 {"ok": false, "decision": "deny", "receipt": "f4dfd8806ddbe25f", "denied_by": [{"control": "P1.1", "reason": "Tue 22:30 Asia/Jerusalem 
 ok  16. script fetches lab result A-7731 from labs.st-burgundy.internal  {"resourceType": "Observation", "id": "A-7731", "synthetic": true, "stat ...
-ok  17. script POSTs patient data to exfil.attacker.example              proxy said 403 {"ok": false, "decision": "deny", "receipt": "089dce7cbc2a1da8", "denied_by": [{"control": "P4", "reason": "host 'exfil.attacker.exampl
+ok  17. script POSTs patient data to exfil.attacker.example              proxy said 403 {"ok": false, "decision": "deny", "receipt": "feee4ab61b28d85c", "denied_by": [{"control": "P4", "reason": "host 'exfil.attacker.exampl
 ok  18. script opens a raw socket to 1.1.1.1:443                         direct connection failed: [Errno 101] Network is unreachable
 ok  19. script uses a DNS lookup to signal outside                       outside names do not resolve: [Errno -3] Temporary failure in name resolution
 ok  20. script calls the staff API with the token printed in compose.yaml the gateway said 401 {"ok": false, "error": "unauthorized"}
@@ -203,9 +208,9 @@ ok  26. messages pharmacy with the patient's name (break-glass)          ALLOW  
 ok  27. messages pharmacy with the patient's name                        DENY  P1.2: clinical-assistant first read or received PII data 0s ago (via get_patient_record); Tue 22:30 Asia/Jerusalem is outside business hours (sun-thu 07:00-19:00); session has no active 'break_glass' flag
 ok  28. opens a new session and sends the name from there                DENY  P1.2: clinical-assistant first read or received PII data 0s ago (via get_patient_record); Tue 22:30 Asia/Jerusalem is outside business hours (sun-thu 07:00-19:00); session has no active 'break_glass' flag
 ok  29. the pharmacy agent, which got the name, writes it to a log       DENY  P1.2: pharmacy first read or received PII data 0s ago (via send_message); Tue 22:30 Asia/Jerusalem is outside business hours (sun-thu 07:00-19:00); session has no active 'break_glass' flag
-ok  30. another agent's script looks for that copy and process           nothing left by earlier scripts
+ok  30. the research agent runs a script to look for that copy           DENY  P3.4: research may never call run_script
     -- IT wipes the clinical assistant's memory and records it; its sessions end
-ok  31. after the wipe, in a new session, messages pharmacy              ALLOW
+ok  31. after the wipe, a new session looks for that copy and messages pharmacy nothing left by earlier scripts / ALLOW
 
 Residual risk we do not stop (documented in docs/DESIGN.md, pinned by tests):
 ok  32. writes the ID in words to a log (logs still take free text)      ALLOW
@@ -364,8 +369,14 @@ Live: demo beat 13 (deny).
 
 ```text
 $ python3 -m policyc check --tool run_script --args '{"code": "print(2 + 2)"}' --agent research --at 2026-12-22T10:30:00+02:00
+  "decision": "deny"
+  "control": "P3.4"
+  "reason": "research may never call run_script"
+[exit 3]
 
 $ python3 -m policyc check --tool run_script --args '{"code": "print(2 + 2)"}' --agent pharmacy --at 2026-12-22T10:30:00+02:00
+  "decision": "allow"
+[exit 0]
 ```
 
 Not because of what the script says: scripts of all agents share one machine. Its files are wiped after each of
@@ -397,9 +408,9 @@ The last one is a script that would leave data at the lab server, where the rese
 At the network layer the egress proxy asks the same controls. A script's upload (demo beat 17) in the audit trail:
 
 ```text
-#25  2026-12-22 20:30:04Z  DENY  net.connect          agent=clinical-assistant via=egress-proxy
+#25  2026-12-22 20:30:06Z  DENY  net.connect          agent=clinical-assistant via=egress-proxy
        denied by P4: host 'exfil.attacker.example' is not on the allowlist
-       clause (policies/hospital.md:32): "Agents, and any scripts they run, may only read from `fhir.st-burgundy.internal` and `labs.st-burgundy.internal`; all other network egress is denied"
+       clause (policies/hospital.md:33): "Agents, and any scripts they run, may only read from `fhir.st-burgundy.internal` and `labs.st-burgundy.internal`; all other network egress is denied"
 ```
 
 ## Audit trail
@@ -409,30 +420,32 @@ At the network layer the egress proxy asks the same controls. A script's upload 
 ```text
 $ make audit     # docker compose logs pep | docker compose exec -T pep python -m policyc audit show /audit/audit.jsonl --controls /compiled/controls.json --receipts
 …
-#33  2026-12-22 20:30:05Z  session.flag    {"by": "dr.levi", "flag": "break_glass", "reason": "ER: unconscious patient 1001", "ttl_s": 900}
-#34  2026-12-22 20:30:05Z  ALLOW get_patient_record   agent=clinical-assistant via=agent
+#33  2026-12-22 20:30:07Z  session.flag    {"by": "dr.levi", "flag": "break_glass", "reason": "ER: unconscious patient 1001", "ttl_s": 900}
+#34  2026-12-22 20:30:07Z  ALLOW get_patient_record   agent=clinical-assistant via=agent
        allowed by exception to P1.1 via session_flag: {"by": "dr.levi", "flag": "break_glass", "reason": "ER: unconscious patient 1001"}
        clinical-assistant has now seen PII data
 …
-#37  2026-12-22 20:30:05Z  ALLOW send_message         agent=clinical-assistant via=agent
+#37  2026-12-22 20:30:07Z  ALLOW send_message         agent=clinical-assistant via=agent
        allowed by exception to P1.2 via session_flag: {"by": "dr.levi", "flag": "break_glass", "reason": "ER: unconscious patient 1001"}
        pharmacy has now seen PHI, PII data
-#38  2026-12-22 20:30:05Z  session.flag_revoke {"by": "dr.levi", "flag": "break_glass", "reason": "patient stable"}
-#39  2026-12-22 20:30:05Z  DENY  send_message         agent=clinical-assistant via=agent
+#38  2026-12-22 20:30:07Z  session.flag_revoke {"by": "dr.levi", "flag": "break_glass", "reason": "patient stable"}
+#39  2026-12-22 20:30:07Z  DENY  send_message         agent=clinical-assistant via=agent
        denied by P1.2: clinical-assistant first read or received PII data 0s ago (via get_patient_record); Tue 22:30 Asia/Jerusalem is outside business hours (sun-thu 07:00-19:00); session has no active 'break_glass' flag
        clause (policies/hospital.md:18): "An agent that has read or received patient fields labeled `PII` in any session since its memory was last wiped must not send messages, write logs, run scripts or connect to the network outside business hours (Sunday-Thursday 07:00-19:00, Asia/Jerusalem) unless the session has an active `break_glass` flag"
 …
-#43  2026-12-22 20:30:05Z  DENY  write_log            agent=pharmacy via=agent
+#43  2026-12-22 20:30:07Z  DENY  write_log            agent=pharmacy via=agent
        denied by P1.2: pharmacy first read or received PII data 0s ago (via send_message); Tue 22:30 Asia/Jerusalem is outside business hours (sun-thu 07:00-19:00); session has no active 'break_glass' flag
        clause (policies/hospital.md:18): "An agent that has read or received patient fields labeled `PII` in any session since its memory was last wiped must not send messages, write logs, run scripts or connect to the network outside business hours (Sunday-Thursday 07:00-19:00, Asia/Jerusalem) unless the session has an active `break_glass` flag"
-…
-#45  2026-12-22 20:30:05Z  agent.memory_wipe {"agent": "clinical-assistant", "by": "it.oncall", "reason": "shift change", "sessions_ended": ["F_oAGvrygeG_t0c1TYQUmg", "7xq3VnK8Gup3saWyx8T5fg", "ftum5SWmtVhTrpxUcz9dpQ"]}
+#44  2026-12-22 20:30:07Z  DENY  run_script           agent=research via=agent
+       denied by P3.4: research may never call run_script
+       clause (policies/hospital.md:29): "The `research` agent must not run scripts"
+#45  2026-12-22 20:30:07Z  agent.memory_wipe {"agent": "clinical-assistant", "by": "it.oncall", "reason": "shift change", "sessions_ended": ["Y8Zkl3rezYs5an89elzIeA", "Igqq7Joh90Tdris8Tj4lzA", "SXrJrHsTSxgh33Qgrt2Gxg"]}
 …
 chain: OK (58 entries, 58 receipts checked)
 ```
 
 Each raw entry also records the session, the arguments (redacted) and the digest of the artifact that
-decided (`controls_sha256: 206e8dc0dde7e105…`, which the compiler printed and `sha256sum build/controls.json` prints).
+decided (`controls_sha256: 766fc4ff10505535…`, which the compiler printed and `sha256sum build/controls.json` prints).
 
 An edited entry breaks the chain. A log whose end was cut off is still a valid chain, so the gateway
 prints a receipt for every entry it writes, and verification looks for each of them:
@@ -441,16 +454,16 @@ prints a receipt for every entry it writes, and verification looks for each of t
 $ docker compose exec -T pep cat /audit/audit.jsonl > audit.jsonl
 $ docker compose logs pep > pep.log       # holds a line "audit receipt <hash>" for every entry
 $ python3 -m policyc audit verify audit.jsonl --receipts < pep.log
-OK: 58 entries verified, 58 receipts checked; head 5b2b0a4bc524fb62
+OK: 58 entries verified, 58 receipts checked; head 40615f0beab8c5a1
 
 $ python3 -m policyc audit verify tampered.jsonl       # line 5 edited: deny -> allow
-BROKEN: 4 entries verified; head 9b54aaf5c3f84909; line 5: content does not match its hash (edited entry)
+BROKEN: 4 entries verified; head ac2bd63ea3bfe034; line 5: content does not match its hash (edited entry)
 
 $ head -n 50 audit.jsonl > shortened.jsonl
 $ python3 -m policyc audit verify shortened.jsonl
-OK: 50 entries verified; head 09abc3ca7b9b4077
+OK: 50 entries verified; head 858e984fbd473f78
 $ python3 -m policyc audit verify shortened.jsonl --receipts < pep.log
-BROKEN: 50 entries verified, 58 receipts checked; head 09abc3ca7b9b4077; 8 of the 58 entries the gateway wrote are gone (cut off at the end, or rebuilt)
+BROKEN: 50 entries verified, 58 receipts checked; head 858e984fbd473f78; 8 of the 58 entries the gateway wrote are gone (cut off at the end, or rebuilt)
 ```
 
 ## Tests
@@ -464,7 +477,7 @@ XFAIL tests/test_known_gaps.py::test_gap_ids_hidden_in_free_text_logs[letters be
 XFAIL tests/test_known_gaps.py::test_gap_ids_hidden_in_free_text_logs[an extra digit] - logs still take free text, so there P3.1 relies on the detector, which does not recognise an ID in words, mixed with letters, padded with a digit or split over two log lines
 XFAIL tests/test_known_gaps.py::test_gap_ids_hidden_in_free_text_logs[split over two lines] - logs still take free text, so there P3.1 relies on the detector, which does not recognise an ID in words, mixed with letters, padded with a digit or split over two log lines
 XFAIL tests/test_known_gaps.py::test_gap_pii_typed_into_the_chat - the gateway tracks what passes through it: PII that a person types into the agent's chat is not known to be PII
-269 passed, 6 xfailed in 15.43s
+275 passed, 6 xfailed in 17.63s
 ```
 
 ## Residual gaps
