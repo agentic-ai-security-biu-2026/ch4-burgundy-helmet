@@ -32,14 +32,12 @@ class AuditLog:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.clock, self.receipt = clock, receipt
         self.lock = threading.Lock()
-        self.seq, self.prev = 0, GENESIS
-        if self.path.exists():
-            ok, count, last, error = verify(self.path)
-            if not ok:
-                raise RuntimeError(f"refusing to append to a broken audit chain: {error}")
-            self.seq, self.prev = count, last
-            if count:  # this container's receipts vouch for the entries of earlier ones, too
-                receipt(last[:RECEIPT])
+        self.path.touch()
+        ok, self.seq, self.prev, error = verify(self.path)
+        if not ok:
+            raise RuntimeError(f"refusing to append to a broken audit chain: {error}")
+        if self.seq:  # this container's receipts vouch for the entries of earlier ones, too
+            receipt(self.prev[:RECEIPT])
 
     def append(self, event: dict) -> dict:
         event = redact(event)
@@ -79,6 +77,8 @@ def verify(path: str | Path, receipts: Iterable[str] = ()) -> tuple[bool, int, s
     """Return (ok, entries_checked, last_hash, error). Every receipt must belong to an entry of the log."""
     prev, n, given = GENESIS, 0, set(receipts)
     missing = set(given)
+    if not Path(path).exists():  # the gateway makes one, even if it is empty, before it answers anybody
+        return False, 0, prev, f"{path} is gone"
     for n, line in enumerate(_lines(path), 1):
         try:
             entry = json.loads(line)

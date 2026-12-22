@@ -17,6 +17,7 @@ import pytest
 from conftest import ROOT, TOKENS, TUESDAY_MORNING, TUESDAY_NIGHT, VALID_ID, http, wait_for
 
 from policyc import detectors, pep
+from policyc.__main__ import main
 from policyc.audit import AuditLog, entries
 from policyc.compiler import compile_clauses
 from policyc.detectors import scan
@@ -652,6 +653,14 @@ def test_unknown_and_ended_sessions_are_denied(harness):
     assert harness.denied_by(sid, "write_log", message="hi") == []
     harness.admin(sid, "end")
     assert harness.denied_by(sid, "write_log", message="hi") == ["SESSION"]
+
+
+def test_the_health_check_notices_a_gateway_that_does_not_answer(harness):
+    port = harness.server.server_address[1]
+    assert main(["health", "--port", str(port)]) == 0
+    harness.server.server_close()
+    with pytest.raises(OSError):
+        main(["health", "--port", str(port)])
 
 
 @proves("TRUST", "deny")

@@ -72,7 +72,7 @@ def test_a_failed_demo_is_shown_and_a_missing_one_is_named(artifact, tmp_path, c
     tests.write_text(json.dumps(_results(artifact)))
     command = ["evidence", "--controls", str(ROOT / "build/controls.json"), "--tests", str(tests),
                "--demo", str(demo), "--out", str(out)]
-    demo.write_text(json.dumps({"passed": 0, "total": 1, "beats": [
+    demo.write_text("ch4-burgundy-helmet_compiler_1\n" + json.dumps({"passed": 0, "total": 1, "beats": [
         {"n": 1, "label": "x", "expect": "deny:P4", "ok": False, "verdict": "ALLOW", "proves": ["P4"]}]}))
     assert main(command) == 1 and "FAILING" in capsys.readouterr().out
     assert "0/1 beats behaved" in out.read_text() and "❌ 1. x" in out.read_text()

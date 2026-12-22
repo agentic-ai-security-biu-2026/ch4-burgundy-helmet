@@ -380,6 +380,22 @@ def test_one_bad_clause_fails_the_whole_document(tmp_path):
     assert not out.exists()  # nothing half-compiled reaches an enforcer
 
 
+@proves("FAIL-CLOSED", "deny")
+@pytest.mark.parametrize("changed", ["policy.md", "catalog.json"])
+def test_an_outdated_artifact_is_refused(changed, tmp_path, monkeypatch, capsys):
+    """The gateway does not start with rules compiled from an older text than the one beside it."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "policy.md").write_bytes((ROOT / "policies/hospital.md").read_bytes())
+    (tmp_path / "catalog.json").write_bytes((ROOT / "catalog/hospital.json").read_bytes())
+    assert main(["compile", "policy.md", "--catalog", "catalog.json", "--out", "build"]) == 0
+    assert main(["explain"]) == 0
+    with (tmp_path / changed).open("a") as f:
+        f.write("\n")
+    for command in (["serve"], ["explain"], ["check", "--tool", "write_log"]):
+        assert main(command) == 1
+        assert f"{changed} has changed since build/controls.json was compiled" in capsys.readouterr().err
+
+
 def test_unresolved_subject_widens_the_deny_and_says_so():
     """A subject the catalog does not know widens the deny to every agent, and the IR records that."""
     c = one("Night-shift agents must not call `prescribe_medication`")

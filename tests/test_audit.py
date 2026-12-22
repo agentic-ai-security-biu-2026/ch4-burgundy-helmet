@@ -51,10 +51,12 @@ def test_tampering_is_detected(harness, tamper, error):
 
 
 @proves("AUDIT", "other")
-def test_a_shortened_log_fails_against_its_receipts(harness, monkeypatch, capsys):
+@pytest.mark.parametrize("line", ["pep-1  | audit receipt {}\n", "\x1b[37maudit receipt\x1b[0m\x1b[37m {}\x1b[0m\n"],
+                         ids=["Docker Compose", "podman-compose, which adds colours"])
+def test_a_shortened_log_fails_against_its_receipts(harness, monkeypatch, capsys, line):
     """A log cut off at the end is still a valid chain; the receipts the gateway printed say what is missing."""
     printed: list[str] = []
-    harness.gw.audit.receipt = lambda head: printed.append(f"pep-1  | audit receipt {head}\n")
+    harness.gw.audit.receipt = lambda head: printed.append(line.format(head))
     lines = _fill(harness)
 
     def check() -> tuple[int, str]:
@@ -67,6 +69,15 @@ def test_a_shortened_log_fails_against_its_receipts(harness, monkeypatch, capsys
     assert verify(harness.audit_path)[0]  # the chain alone cannot tell
     code, out = check()
     assert code == 2 and "BROKEN" in out and "1 of the 4 entries the gateway wrote are gone" in out
+
+
+@proves("AUDIT", "other")
+def test_a_log_that_is_gone_is_not_an_empty_log(harness, capsys):
+    """The gateway makes the log when it starts. Nothing happened yet is fine; no log at all is not."""
+    show = ["audit", "show", str(harness.audit_path)]
+    assert main(show) == 0 and "chain: OK (0 entries)" in capsys.readouterr().out
+    harness.audit_path.unlink()
+    assert main(show) == 2 and "is gone" in capsys.readouterr().out
 
 
 @proves("AUDIT", "other")

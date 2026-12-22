@@ -170,6 +170,14 @@ def validate(artifact: dict) -> dict:
 
 
 def load(path: str | Path) -> tuple[dict, str]:
-    """Load and validate an artifact; return it with its content digest."""
+    """Load and validate an artifact; return it with its content digest.
+
+    An outdated artifact is refused: the policy or the catalog that it was compiled from is at hand, and has changed.
+    """
     raw = Path(path).read_bytes()
-    return validate(json.loads(raw)), sha256(raw)
+    artifact = validate(json.loads(raw))
+    for origin in (artifact["source"], artifact["catalog"]):
+        file = Path(origin["file"])
+        if file.is_file() and sha256(file.read_bytes()) != origin["sha256"]:
+            raise IRError(f"{file} has changed since {path} was compiled from it; compile it again")
+    return artifact, sha256(raw)

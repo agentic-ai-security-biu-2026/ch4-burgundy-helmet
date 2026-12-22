@@ -49,8 +49,9 @@ An agent, a tool, an argument or a message recipient that the catalog does not d
 
 ## Run it
 
-Requirements: Python 3.11+ (standard library only) and, for the full harness, Podman or Docker
-(Engine 26 or later) with Compose. Clone the lab runtime **next to** this repo, as the challenge expects:
+Requirements: Python 3.11+ (standard library only) and, for the full harness, Docker (Engine 26 or later)
+or rootless Podman (tested with 4.9) with Compose: `docker compose`, or podman-compose 1.3 or later.
+Clone the lab runtime **next to** this repo, as the challenge expects:
 
 ```bash
 mkdir -p workdir && cd workdir
@@ -70,7 +71,7 @@ python3 -m policyc prove      # 178 tests generated from the IR: every condition
 **2. Test** (allow and deny for every control through the live gateway, the proxy, the audit chain):
 
 ```bash
-pip install pytest && python3 -m pytest      # 264 passed, 6 xfailed (the xfails are documented gaps)
+pip install pytest && python3 -m pytest      # 269 passed, 6 xfailed (the xfails are documented gaps)
 ```
 
 **3. Run the harness and the attack demo:**
@@ -85,7 +86,9 @@ make down
 
 `make e2e` runs all of these in order. With Podman add `COMPOSE="podman compose"` to each command. The
 first run writes random tokens to `.env`. The demo pins the gateway clock to Tuesday 22:30 in Israel so
-P1 is reproducible; start with `POLICYC_NOW= make up` for the real clock.
+P1 is reproducible; start with `DEMO_CLOCK= make up` for the real clock. To try a rule of your own, edit
+`policies/hospital.md` and run `make up`: the gateway then enforces the new text, or you read which sentence
+the compiler could not translate.
 
 **4. Ask for one decision offline:**
 

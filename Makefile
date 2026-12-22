@@ -20,14 +20,17 @@ tokens:    ## write random tokens to .env, once (without them compose.yaml uses 
 	@grep -qs '^ADMIN_TOKEN=' .env || (umask 077; $(PYTHON) -c "import secrets; \
 		[print(f'{n}_TOKEN={secrets.token_hex(16)}') for n in ('AGENT', 'ADMIN', 'PROXY', 'SANDBOX')]" >> .env)
 
+# A policy that does not compile stops here. The containers are recreated because podman-compose would
+# otherwise keep the old ones, and with them the old policy.
 up: tokens ## compile in a container and start pep, egress proxy, sandbox, lab stub, fhir, labs
-	$(COMPOSE) up -d --build pep egress sandbox mcp-gateway fhir labs
+	$(COMPOSE) run --rm --build compiler
+	$(COMPOSE) up -d --build --force-recreate pep egress sandbox mcp-gateway fhir labs
 
 baseline: up   ## the same attack straight at the lab gateway stub, with no policyc in front
-	$(COMPOSE) run --rm baseline
+	$(COMPOSE) --profile demo run --rm baseline
 
 demo: up   ## run the scripted attack; exits non-zero if any beat misbehaves
-	$(COMPOSE) run --rm demo
+	$(COMPOSE) --profile demo run --rm demo
 
 audit:     ## show the audit trail, each denial traced to its English clause, and check it against its receipts
 	$(COMPOSE) logs pep | $(COMPOSE) exec -T pep python -m policyc audit show /audit/audit.jsonl \
@@ -35,7 +38,7 @@ audit:     ## show the audit trail, each denial traced to its English clause, an
 
 evidence:  ## EVIDENCE.md: clause -> control -> proof, from the tests and the demo (left out without Docker)
 	$(PYTHON) -m pytest -q --evidence=build/evidence/tests.json
-	-$(COMPOSE) run --rm -T demo --json > build/evidence/demo.json 2> build/evidence/demo.log
+	-$(COMPOSE) --profile demo run --rm -T demo --json > build/evidence/demo.json 2> build/evidence/demo.log
 	$(PYTHON) -m policyc evidence --controls build/controls.json --tests build/evidence/tests.json \
 		--demo build/evidence/demo.json --out EVIDENCE.md
 

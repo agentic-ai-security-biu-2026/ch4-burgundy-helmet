@@ -31,7 +31,8 @@ BUILT_IN = {
              "memory wipes, and break-glass needs a reason and an end; the agent, admin and proxy tokens are "
              "separate, checked on every request, and refused when a script sends them.",
     "FAIL-CLOSED": "A clause the compiler cannot translate exactly, or a mistake in the catalog, fails the whole "
-                   "build, and no policy is skipped silently; nothing is written and no enforcer starts.",
+                   "build, and no policy is skipped silently; nothing is written, and no enforcer starts with "
+                   "rules that are older than their text.",
     "EGRESS": "Scripts reach the network only through the egress proxy, which asks the PEP; if the PEP is "
               "unreachable the proxy refuses.",
     "SANDBOX": "Scripts run one at a time, each with its own key. A connection without the running script's key is "
@@ -203,8 +204,9 @@ def write(controls: str, tests: str, demo: str | None, out: str) -> bool:
     test_results = json.loads(Path(tests).read_text(encoding="utf-8"))
     demo_results = None
     if demo and Path(demo).is_file():
+        printed = Path(demo).read_text(encoding="utf-8")
         try:
-            demo_results = json.loads(Path(demo).read_text(encoding="utf-8"))
+            demo_results = json.loads(printed[printed.find("{"):])  # podman-compose names the containers first
         except ValueError:
             demo_results = None  # nothing in it: the demo did not run, and the matrix says so
     text = render(artifact, test_results, demo_results)

@@ -21,8 +21,8 @@ artifact at every door the agents have: their tool calls and their scripts' netw
 
 The compiler accepts a **controlled-English grammar**: ordinary policy sentences, but only
 constructions it can map exactly. It never guesses. Any clause it cannot translate completely makes
-the whole compile fail, so no enforcer ever runs a partial or approximate policy (in Compose the PEP
-does not start if the compiler fails).
+the whole compile fail, so no enforcer ever runs a partial or approximate policy (`make up` stops there).
+Nor an old one: the PEP refuses an artifact if the policy or the catalog beside it has changed since.
 
 | Form | Example | Becomes |
 |---|---|---|
@@ -299,6 +299,8 @@ leaves agents that have seen no PII alone.
 | A script with a NUL character looked like one that took the sandbox down, and the log said so | the agent gets an error instead | `test_a_script_that_cannot_start_is_not_a_crash` |
 | A script could write to an allowlisted server: an ID left at the lab server was there for a script of the research agent to read, a way around P3 | P4 reworded from "may only connect to" to "may only read from" | `test_a_script_cannot_leave_data_at_a_server_it_may_read_from` |
 | When a demo step failed, `make evidence` left the whole demo out as "not included", and the table still said that every control had passing evidence | a failed step turns its row and the verdict red | `test_a_failed_demo_is_shown_and_a_missing_one_is_named` |
+| podman-compose colours the gateway's output, and `make audit` then missed some of its receipts (54 of 58 were counted), so a log that was cut off could pass | colours are removed first; a log that is gone altogether is reported, too | `test_a_shortened_log_fails_against_its_receipts`, `test_a_log_that_is_gone_is_not_an_empty_log` |
+| With podman-compose, `make up` after an edit of the policy reported success, and the old containers went on enforcing the old rules | `make up` compiles first and recreates the containers; an artifact that is older than its policy or catalog is refused | `test_an_outdated_artifact_is_refused` |
 
 ### What is still open
 

@@ -1,4 +1,4 @@
-"""policyc command line: compile | explain | prove | check | serve | egress | sandbox | audit | evidence."""
+"""policyc command line: compile | explain | prove | check | serve | health | egress | sandbox | audit | evidence."""
 from __future__ import annotations
 
 import argparse
@@ -9,6 +9,7 @@ import sys
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
+from http.client import HTTPConnection
 
 from . import audit, emit, evidence, explain, ir, prove
 from .compiler import CompileFailed, compile_files
@@ -110,6 +111,12 @@ def cmd_serve(a: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_health(a: argparse.Namespace) -> int:
+    gateway = HTTPConnection("127.0.0.1", a.port, timeout=5)
+    gateway.request("GET", "/healthz")  # raises, so the exit status is 1, if nothing listens
+    return 0 if gateway.getresponse().status == 200 else 1
+
+
 def cmd_egress(a: argparse.Namespace) -> int:
     from .egress import EgressProxy, pdp_client
     print(f"policyc egress proxy on :{a.port}, deciding via {a.pdp}", flush=True)
@@ -125,7 +132,8 @@ def cmd_sandbox(a: argparse.Namespace) -> int:
 
 
 def cmd_audit(a: argparse.Namespace) -> int:
-    receipts = re.findall(r"audit receipt ([0-9a-f]+)", sys.stdin.read()) if a.receipts else []
+    output = re.sub(r"\x1b\[[\d;]*m", "", sys.stdin.read()) if a.receipts else ""  # podman-compose colours it
+    receipts = re.findall(r"audit receipt ([0-9a-f]+)", output)
     ok, n, head, error = audit.verify(a.file, receipts)
     checked = f", {len(receipts)} receipts checked" if a.receipts else ""
     if a.action == "verify":
@@ -136,7 +144,7 @@ def cmd_audit(a: argparse.Namespace) -> int:
     if a.controls:
         artifact, _ = ir.load(a.controls)
         clauses = {c["id"]: c for c in artifact["controls"]}
-    for e in audit.entries(a.file, n):  # nothing past the point where the chain breaks
+    for e in audit.entries(a.file, n) if n else ():  # nothing past the point where the chain breaks
         when = datetime.fromtimestamp(e["ts"], UTC).strftime("%Y-%m-%d %H:%M:%SZ")
         if e["event"] != "tool.call":
             detail = {k: v for k, v in e.items() if k not in ("seq", "ts", "event", "prev", "hash", "session")}
@@ -203,6 +211,10 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--sandbox", default="", help="sandbox runner, e.g. http://sandbox:8092")
     c.set_defaults(func=cmd_serve)
 
+    c = sub.add_parser("health", help="exit 0 if the PEP answers (the container's health check)")
+    c.add_argument("--port", type=int, default=8091)
+    c.set_defaults(func=cmd_health)
+
     c = sub.add_parser("egress", help="run the egress proxy for the script sandbox")
     c.add_argument("--pdp", required=True, help="PEP base URL, e.g. http://pep:8091")
     c.add_argument("--port", type=int, default=3128)
@@ -229,7 +241,11 @@ def main(argv: list[str] | None = None) -> int:
     c.set_defaults(func=cmd_evidence)
 
     a = p.parse_args(argv)
-    return a.func(a)
+    try:
+        return a.func(a)
+    except ir.IRError as e:  # a damaged or an outdated artifact
+        print(f"policyc: {e}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
