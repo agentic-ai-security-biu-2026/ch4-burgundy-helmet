@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import importlib
 import inspect
+import json
 
 import pytest
 from conftest import ROOT
@@ -62,6 +63,21 @@ def test_the_matrix_only_claims_what_ran(artifact):
     demo = {"passed": 1, "total": 2, "beats": [
         {"n": 1, "label": "x", "expect": "deny:P4", "ok": False, "verdict": "ALLOW", "proves": ["P4"]}]}
     assert "**Overall: ❌" in render(artifact, results, demo)
+
+
+@pytest.mark.proves("AUDIT", "other")
+def test_a_failed_demo_is_shown_and_a_missing_one_is_named(artifact, tmp_path, capsys):
+    """A demo step that went wrong turns the table red; it is not left out as if the demo had not run."""
+    tests, demo, out = tmp_path / "tests.json", tmp_path / "demo.json", tmp_path / "EVIDENCE.md"
+    tests.write_text(json.dumps(_results(artifact)))
+    command = ["evidence", "--controls", str(ROOT / "build/controls.json"), "--tests", str(tests),
+               "--demo", str(demo), "--out", str(out)]
+    demo.write_text(json.dumps({"passed": 0, "total": 1, "beats": [
+        {"n": 1, "label": "x", "expect": "deny:P4", "ok": False, "verdict": "ALLOW", "proves": ["P4"]}]}))
+    assert main(command) == 1 and "FAILING" in capsys.readouterr().out
+    assert "0/1 beats behaved" in out.read_text() and "❌ 1. x" in out.read_text()
+    demo.write_text("")  # what is left when there is no stack to run the demo on
+    assert main(command) == 0 and "End-to-end demo: it did not run" in out.read_text()
 
 
 def test_explain_prints_every_control_next_to_its_clause(artifact, capsys):

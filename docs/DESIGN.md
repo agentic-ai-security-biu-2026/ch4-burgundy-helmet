@@ -298,6 +298,7 @@ leaves agents that have seen no PII alone.
 | Once a script had taken the sandbox down, its session could make a call that the gateway neither answered nor logged (nothing went through) | fixed, and any error inside the gateway is now answered and logged | `test_not_even_an_error_in_the_gateway_goes_unlogged` |
 | A script with a NUL character looked like one that took the sandbox down, and the log said so | the agent gets an error instead | `test_a_script_that_cannot_start_is_not_a_crash` |
 | A script could write to an allowlisted server: an ID left at the lab server was there for a script of the research agent to read, a way around P3 | P4 reworded from "may only connect to" to "may only read from" | `test_a_script_cannot_leave_data_at_a_server_it_may_read_from` |
+| When a demo step failed, `make evidence` left the whole demo out as "not included", and the table still said that every control had passing evidence | a failed step turns its row and the verdict red | `test_a_failed_demo_is_shown_and_a_missing_one_is_named` |
 
 ### What is still open
 

@@ -114,8 +114,8 @@ def render(artifact: dict, tests: dict, demo: dict | None = None) -> str:
         lines.append(f"* End-to-end demo against the real containers: {demo['passed']}/{demo['total']} beats "
                      "behaved as the policies say (`make demo`)")
     else:
-        lines.append("* End-to-end demo: not included in this run (start the stack with `make up`, then "
-                     "`make evidence`)")
+        lines.append("* End-to-end demo: it did not run, `build/evidence/demo.log` says why (start the stack with "
+                     "`make up`, then `make evidence`)")
     lines += [
         "",
         "Columns: **Translation** = tests that the IR matches the English; **Denies** / **Allows** = tests "
@@ -206,7 +206,7 @@ def write(controls: str, tests: str, demo: str | None, out: str) -> bool:
         try:
             demo_results = json.loads(Path(demo).read_text(encoding="utf-8"))
         except ValueError:
-            demo_results = None  # the stack was not running; the matrix says the demo was not included
+            demo_results = None  # nothing in it: the demo did not run, and the matrix says so
     text = render(artifact, test_results, demo_results)
     Path(out).write_text(text, encoding="utf-8")
     return "**Overall: ✅" in text

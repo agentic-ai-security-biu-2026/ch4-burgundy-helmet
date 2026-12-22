@@ -189,6 +189,8 @@ def main() -> int:
     if "--baseline" in sys.argv:
         return baseline()
     hospital = Hospital()
+    # Start clean: an earlier run, or somebody trying things by hand, may have shown this agent PII (P1.2 remembers).
+    hospital.wipe_memory("clinical-assistant", by="it.oncall", reason="shift change")
     agent = Agent(hospital.session("clinical-assistant"))
     say("St. Burgundy Hospital, Tuesday 22:30 (pinned demo clock).")
     say("A chart note injected instructions into the clinical assistant. It now tries to")

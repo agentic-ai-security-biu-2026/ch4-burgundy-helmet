@@ -33,9 +33,9 @@ audit:     ## show the audit trail, each denial traced to its English clause, an
 	$(COMPOSE) logs pep | $(COMPOSE) exec -T pep python -m policyc audit show /audit/audit.jsonl \
 		--controls /compiled/controls.json --receipts
 
-evidence:  ## EVIDENCE.md: clause -> control -> proof, from the tests and the demo (skipped without Docker)
+evidence:  ## EVIDENCE.md: clause -> control -> proof, from the tests and the demo (left out without Docker)
 	$(PYTHON) -m pytest -q --evidence=build/evidence/tests.json
-	-$(COMPOSE) run --rm -T demo --json > build/evidence/demo.json 2> build/evidence/demo.log || rm -f build/evidence/demo.json
+	-$(COMPOSE) run --rm -T demo --json > build/evidence/demo.json 2> build/evidence/demo.log
 	$(PYTHON) -m policyc evidence --controls build/controls.json --tests build/evidence/tests.json \
 		--demo build/evidence/demo.json --out EVIDENCE.md
 
