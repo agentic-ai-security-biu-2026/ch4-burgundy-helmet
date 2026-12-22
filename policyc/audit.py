@@ -7,7 +7,8 @@ end, or rebuilt, is still a valid chain, so the gateway also hands out a
 receipt for every entry (it prints them, and the container's own output is kept
 elsewhere), and `verify` can check that the log still holds every one. Entries
 are passed through the content detectors before they are written: policy P3 says
-national ID numbers must never appear in logs, and this log is a log.
+national ID numbers must never appear in logs, and this log is a log. An entry
+is written whole or not at all, and nothing the PEP decides happens without one.
 """
 from __future__ import annotations
 
@@ -37,16 +38,24 @@ class AuditLog:
             if not ok:
                 raise RuntimeError(f"refusing to append to a broken audit chain: {error}")
             self.seq, self.prev = count, last
+            if count:  # this container's receipts vouch for the entries of earlier ones, too
+                receipt(last[:RECEIPT])
 
     def append(self, event: dict) -> dict:
         event = redact(event)
         with self.lock:
             entry = {"seq": self.seq + 1, "ts": round(self.clock(), 3), **event, "prev": self.prev}
             entry["hash"] = ir.sha256(ir.canonical(entry))
-            with self.path.open("ab") as f:
-                f.write(_line(entry))
-                f.flush()
-                os.fsync(f.fileno())
+            line = _line(entry)
+            with self.path.open("ab", buffering=0) as f:
+                end = f.tell()
+                try:
+                    if f.write(line) != len(line):
+                        raise OSError("no space for a whole audit entry")
+                    os.fsync(f.fileno())
+                except OSError:
+                    f.truncate(end)  # half an entry would break the chain for good
+                    raise
             self.seq, self.prev = entry["seq"], entry["hash"]
             self.receipt(entry["hash"][:RECEIPT])
             return entry

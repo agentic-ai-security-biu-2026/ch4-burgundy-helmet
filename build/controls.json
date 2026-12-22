@@ -3,7 +3,10 @@
   "compiler": "policyc/1",
   "source": {
     "file": "policies/hospital.md",
-    "sha256": "33b899557f9e753524ca8c344bc0f4d55eb5e4dd42313bff616ec24a8c25b375"
+    "sha256": "33b899557f9e753524ca8c344bc0f4d55eb5e4dd42313bff616ec24a8c25b375",
+    "lines_skipped": [
+      "1-14"
+    ]
   },
   "catalog": {
     "file": "catalog/hospital.json",

@@ -5,12 +5,14 @@ script's only way to reach any host is this HTTP proxy (CONNECT for TLS,
 absolute-URI requests for plain HTTP). For every connection the proxy asks the
 PEP's decision endpoint about the pseudo-tool `net.connect`, so the decision
 and its audit entry come from the same compiled controls as every other tool
-call. The PEP itself knows whose script is running; whatever the script says
-about its session is ignored. If the PEP cannot be reached the connection is
-refused (fail closed).
+call. The proxy password in a script's environment is a key that the PEP made
+for that one run; the proxy passes it on, and the PEP refuses a connection that
+does not hold the key of the script that is running. If the PEP cannot be
+reached the connection is refused as well (fail closed).
 """
 from __future__ import annotations
 
+import base64
 import json
 import re
 import select
@@ -28,14 +30,15 @@ MAX_HEAD = 64 * 1024
 # Strict on purpose: the server behind us must read the request exactly as we did.
 _REQUEST_LINE = re.compile(r"([A-Z]+) ([!-~]+) (HTTP/1\.[01])")
 _HEADER = re.compile(r"[\w!#$%&'*+.^`|~-]+:[\t -~\x80-\xff]*", re.ASCII)
+_CREDENTIALS = re.compile(rb"\r\nproxy-authorization:[ \t]*basic[ \t]+([\w+/=]+)[ \t]*\r\n", re.I)
 
-Decider = Callable[[str, int], dict]
+Decider = Callable[[str, int, str], dict]
 
 
 def pdp_client(pdp_url: str, token: str) -> Decider:
     """Ask the PEP's /pdp/decide endpoint; any failure is a deny."""
-    def decide(host: str, port: int) -> dict:
-        payload = {"tool": "net.connect", "args": {"host": host, "port": port}}
+    def decide(host: str, port: int, key: str) -> dict:
+        payload = {"tool": "net.connect", "args": {"host": host, "port": port}, "key": key}
         req = urllib.request.Request(pdp_url.rstrip("/") + "/pdp/decide", data=json.dumps(payload).encode(),
                                      method="POST", headers={"Content-Type": "application/json",
                                                              "Authorization": f"Bearer {token}"})
@@ -76,6 +79,15 @@ def parse_request(head: bytes) -> tuple[str, int, bytes | None]:
     return host, port, "\r\n".join(request).encode("latin-1")
 
 
+def script_key(head: bytes) -> str:
+    """The password in the proxy credentials of a request; empty if there is none."""
+    m = _CREDENTIALS.search(head)
+    try:
+        return base64.b64decode(m[1]).decode().partition(":")[2] if m else ""
+    except ValueError:
+        return ""
+
+
 class _Handler(socketserver.StreamRequestHandler):
     rbufsize = 0  # unbuffered, so no client bytes are stranded in a buffer before piping
     server: EgressProxy
@@ -91,7 +103,7 @@ class _Handler(socketserver.StreamRequestHandler):
             host, port, request = parse_request(head)
         except ValueError as e:
             return self._reply(400, {"ok": False, "error": f"bad proxy request: {e}"})
-        verdict = self.server.decide(host, port)
+        verdict = self.server.decide(host, port, script_key(head))
         if not verdict.get("ok"):
             return self._reply(403, verdict)
         try:

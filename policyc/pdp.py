@@ -33,6 +33,7 @@ class Session:
     flags: dict[str, dict] = field(default_factory=dict)  # name -> {"by", "reason", "at", "expires"}
     approvals: list[dict] = field(default_factory=list)  # {"tool", "args_sha256", "by", "at", "used"}
     seen: dict[str, dict] = field(default_factory=dict)  # data label -> {"at", "via"}; shared by the agent's sessions
+    scripts_off: bool = False  # one of its scripts took the sandbox down
 
 
 @dataclass
@@ -150,8 +151,8 @@ def _when(c: dict, spec: dict, args: dict, session: Session, now: float) -> tupl
         return bool(hit), f"requests {c['label']} field(s) {hit}{note}"
     if kind == "agent_has_seen":
         seen = session.seen.get(c["label"])
-        return bool(seen), seen and (f"{session.agent} first read or received {c['label']} data "
-                                     f"{round(now - seen['at'])}s ago (via {seen['via']})")
+        return bool(seen), (f"{session.agent} first read or received {c['label']} data "
+                            f"{round(now - seen['at'])}s ago (via {seen['via']})") if seen else ""
     if kind == "sink_in":
         if spec["kind"] == "log":
             hit = [s for s in c["sinks"] if s == "log"]
@@ -210,14 +211,14 @@ def _unless(c: dict, tool: str, args: dict, session: Session, now: float) -> tup
         return _step_up(c, tool, args, session, now)
     if kind == "session_flag":
         flag = session.flags.get(c["flag"])
-        if flag and (flag.get("expires") is None or now < flag["expires"]):
+        if flag and now < flag["expires"]:
             return {"flag": c["flag"], "by": flag["by"], "reason": flag["reason"]}, None, ""
         return None, None, f"session has no active {c['flag']!r} flag"
     if kind == "human_approval":
         digest = args_digest(args)
         for a in session.approvals:
             if not a["used"] and a["tool"] == tool and a["args_sha256"] == digest:
-                return {k: v for k, v in a.items() if k != "used"}, a, ""
+                return {"by": a["by"], "age_s": round(now - a["at"]), "bound": "this call"}, a, ""
         return None, None, f"no unused human approval for this exact {tool} call"
     raise ValueError(f"unknown exception {kind!r}")
 

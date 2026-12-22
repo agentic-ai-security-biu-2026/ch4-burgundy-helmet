@@ -1,7 +1,7 @@
 """Policy enforcement point (PEP): the only door between agents and their tools.
 
 Data plane (agent token):   POST /tools/call            {"session", "tool", "args"}
-Egress proxy (proxy token): POST /pdp/decide            {"tool", "args"}
+Egress proxy (proxy token): POST /pdp/decide            {"tool", "args", "key"}
 Control plane (admin token, i.e. the hospital IdP / on-call staff, never the agent):
     POST /admin/sessions                   {"agent"}                       -> {"session"}
     POST /admin/sessions/<id>/step-up      {"role", "user"[, "tool", "args"]}  (with tool+args: bound to that call)
@@ -17,11 +17,12 @@ decision and every control-plane change is written to the audit log first.
 
 The PEP also keeps the state the policies need: single-use grants are marked
 used, and what each agent has seen (P1.2) is remembered across its sessions
-and rebuilt from the audit log after a restart. Scripts run one at a time, so
-every connection out of the sandbox belongs to the session whose script is
-running; a script cannot claim another session, or none. It shares a network
-with the PEP, so it can call the endpoints above, but it gets 401 even with the
-right token: requests from the sandbox's address are never authorized.
+and rebuilt from the audit log after a restart. Scripts run one at a time, each
+with its own key for the egress proxy, so every connection out of the sandbox
+belongs to the session whose script is running: one without that key, such as a
+connection that an earlier script left in a queue, is refused. A script shares a
+network with the PEP, so it can call the endpoints above, but it gets 401 even
+with the right token: requests from the sandbox's address are never authorized.
 """
 from __future__ import annotations
 
@@ -36,7 +37,9 @@ import time
 import urllib.error
 import urllib.request
 from collections import defaultdict
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
 from urllib.parse import urlsplit
 
 from .audit import RECEIPT, AuditLog, entries
@@ -47,6 +50,8 @@ MAX_BODY = 1 << 16
 MAX_NAME = 64  # session ids and tool names are shorter
 MAX_NESTING = 64
 MAX_VALUES = 256
+MAX_OPEN = 64  # connections one address may hold, so that nobody can take the ones staff need
+MAX_FLAG_S = 12 * 3600  # break-glass closes by itself, at the latest after a night
 _DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # never use ambient proxies
 
 
@@ -61,14 +66,18 @@ class Gateway:
         self.tokens = {"agent": agent_token, "admin": admin_token, "proxy": proxy_token}
         self.upstream, self.upstream_token = upstream.rstrip("/"), upstream_token
         self.sandbox, self.sandbox_token = sandbox.rstrip("/"), sandbox_token
-        self.script_host, self.script_addresses = urlsplit(sandbox).hostname, []
+        self.script_host = urlsplit(sandbox).hostname
+        self.script_addresses: list[str] = []
         self.clock, self.clock_label = clock, clock_label
         self.sessions: dict[str, Session] = {}
         self.seen: dict[str, dict[str, dict]] = {}  # agent -> data label -> when and how it was first seen
         self.lock = threading.Lock()
-        self.scanning = defaultdict(threading.Lock)  # session -> its long messages are scanned one at a time
-        self.script_lock = threading.Lock()  # one script at a time ...
-        self.running: str | None = None      # ... so this session owns every connection out of the sandbox
+        # One long message of a session is scanned at a time, so that its flood slows only the session itself.
+        # Its scripts do not wait for its messages: the one whose turn it is would keep everyone else's waiting.
+        self.scanning: defaultdict[tuple, threading.Lock] = defaultdict(threading.Lock)  # (session, is a script)
+        self.script_lock = threading.Lock()  # one script runs at a time, and one of every session waits in line
+        self.in_line: defaultdict[str, threading.Lock] = defaultdict(threading.Lock)  # session -> its place in line
+        self.running: tuple[str, str] | None = None  # key and session of the running script
         for e in entries(audit.path) if audit.path.exists() else []:
             self._record_seen(e.get("exposes", {}), e.get("tool", ""), e["ts"])
             if e["event"] == "agent.memory_wipe":
@@ -81,59 +90,60 @@ class Gateway:
         return self.sessions[sid]
 
     def create_session(self, agent: str) -> Session:
-        with self.lock:
+        with self.lock:  # here and below: logged first, so a change that cannot be logged does not happen
             s = Session(id=secrets.token_urlsafe(16), agent=agent, created=self.clock(),
                         seen=self.seen.setdefault(agent, {}))
+            self.audit.append({"event": "session.create", "session": s.id, "agent": agent})
             self.sessions[s.id] = s
-        self.audit.append({"event": "session.create", "session": s.id, "agent": agent})
         return s
 
     def step_up(self, sid: str, role: str, user: str, tool: str | None = None, args: dict | None = None) -> None:
         """Record a completed step-up; with `tool` and `args` it is bound to that exact call, once."""
-        record = {"role": role, "user": user, "at": self.clock()}
-        event = {"event": "session.step_up", "session": sid, "role": role, "user": user}
+        record: dict = {"role": role, "user": user, "at": self.clock()}
+        event: dict = {"event": "session.step_up", "session": sid, "role": role, "user": user}
         if tool is not None:
             record.update(tool=tool, args_sha256=args_digest(args or {}), used=False)
-            event.update(tool=tool, args=args or {}, args_sha256=record["args_sha256"])
+            event.update(tool=tool, args=args or {})  # not the digest: trying all IDs would find the one in it
         with self.lock:
-            self._session(sid).step_ups.append(record)
-        self.audit.append(event)
+            session = self._session(sid)
+            self.audit.append(event)
+            session.step_ups.append(record)
 
-    def set_flag(self, sid: str, flag: str, by: str, reason: str, ttl_s: float | None = None) -> None:
-        now = self.clock()
+    def set_flag(self, sid: str, flag: str, by: str, reason: str, ttl_s: float) -> None:
         with self.lock:
-            self._session(sid).flags[flag] = {"by": by, "reason": reason, "at": now,
-                                              "expires": now + ttl_s if ttl_s is not None else None}
-        self.audit.append({"event": "session.flag", "session": sid, "flag": flag, "by": by,
-                           "reason": reason, "ttl_s": ttl_s})
+            session, now = self._session(sid), self.clock()
+            self.audit.append({"event": "session.flag", "session": sid, "flag": flag, "by": by,
+                               "reason": reason, "ttl_s": ttl_s})
+            session.flags[flag] = {"by": by, "reason": reason, "at": now, "expires": now + ttl_s}
 
     def revoke_flag(self, sid: str, flag: str, by: str, reason: str = "") -> None:
         with self.lock:
-            self._session(sid).flags.pop(flag, None)
-        self.audit.append({"event": "session.flag_revoke", "session": sid, "flag": flag, "by": by, "reason": reason})
+            session = self._session(sid)
+            self.audit.append({"event": "session.flag_revoke", "session": sid, "flag": flag, "by": by,
+                               "reason": reason})
+            session.flags.pop(flag, None)
 
     def approve(self, sid: str, tool: str, args: dict, by: str) -> None:
-        digest = args_digest(args)
         with self.lock:
-            self._session(sid).approvals.append({"tool": tool, "args_sha256": digest, "by": by,
-                                                 "at": self.clock(), "used": False})
-        self.audit.append({"event": "session.approval", "session": sid, "tool": tool,
-                           "args_sha256": digest, "by": by})
+            session = self._session(sid)
+            self.audit.append({"event": "session.approval", "session": sid, "tool": tool, "args": args, "by": by})
+            session.approvals.append({"tool": tool, "args_sha256": args_digest(args), "by": by,
+                                      "at": self.clock(), "used": False})
 
     def end_session(self, sid: str) -> None:
         with self.lock:
+            self.audit.append({"event": "session.end", "session": sid})
             self.sessions.pop(sid, None)
-        self.audit.append({"event": "session.end", "session": sid})
 
     def wipe_memory(self, agent: str, by: str, reason: str = "") -> int:
         """Staff wiped the agent's memory: forget what it has seen and end its sessions (their context is memory)."""
         with self.lock:
             ended = [sid for sid, s in self.sessions.items() if s.agent == agent]
+            self.audit.append({"event": "agent.memory_wipe", "agent": agent, "by": by, "reason": reason,
+                               "sessions_ended": ended})
             for sid in ended:
                 del self.sessions[sid]
             self.seen.pop(agent, None)
-            self.audit.append({"event": "agent.memory_wipe", "agent": agent, "by": by, "reason": reason,
-                               "sessions_ended": ended})
         return len(ended)
 
     def _record_seen(self, exposed: dict[str, list[str]], via: str, at: float) -> None:
@@ -148,10 +158,15 @@ class Gateway:
                 self.script_addresses = socket.gethostbyname_ex(self.script_host)[2]
         return address in self.script_addresses
 
+    def script_session(self, key: object) -> str | None:
+        """The session a connection out of the sandbox belongs to; None unless it holds the running script's key."""
+        running = self.running
+        return running[1] if running and hmac.compare_digest(running[0].encode(), str(key).encode()) else None
+
     # ---- data plane
-    def evaluate(self, sid: str | None, tool: str, args: object, *, via_proxy: bool) -> tuple[Decision, dict]:
+    def evaluate(self, sid: str | None, tool: str, args: Any, *, via_proxy: bool) -> tuple[Decision, dict]:
         spec = self.artifact["tools"].get(tool, {})
-        with self.scanning[sid if sid in self.sessions else None]:  # so that an agent's flood slows only the agent
+        with self.scanning[sid if sid in self.sessions else None, spec.get("kind") == "exec"]:
             redact(args)  # fills the detectors' cache: nothing long is scanned while the lock is held
         with self.lock:
             session = self.sessions.get(sid) if sid else None
@@ -160,8 +175,11 @@ class Gateway:
                 d = Decision(False, [{"control": "DEFAULT",
                                       "reason": f"tool {tool!r} is not callable on this endpoint"}])
             elif session is None:
-                d = Decision(False, [{"control": "SESSION", "reason": "no script of a live session is running"
+                d = Decision(False, [{"control": "SESSION", "reason": "not from the running script of a live session"
                                       if via_proxy else "unknown or ended session"}])
+            elif session.scripts_off and spec["kind"] == "exec":
+                d = Decision(False, [{"control": "SANDBOX", "reason": "a script of this session took the sandbox "
+                                                                       "down"}])
             else:
                 now = self.clock()
                 d = decide(self.artifact, tool, args, session, now)
@@ -186,38 +204,59 @@ class Gateway:
             body["exceptions"] = d.exceptions
         return d, body
 
-    def call_tool(self, sid: str, tool: str, args: object) -> tuple[int, dict]:
+    def call_tool(self, sid: str, tool: str, args: Any) -> tuple[int, dict]:
+        if self.artifact["tools"].get(tool, {}).get("kind") != "exec" or sid not in self.sessions:
+            return self._call(sid, tool, args)
+        with self.in_line[sid], self.script_lock:  # decided when its turn comes: break-glass may be closed by then
+            return self._call(sid, tool, args)
+
+    def _call(self, sid: str, tool: str, args: Any) -> tuple[int, dict]:
         d, body = self.evaluate(sid, tool, args, via_proxy=False)
         if not d.allow:
             return 403, body
         body["result"] = self._forward(sid, tool, args)
+        if sid not in self.sessions:  # ended, perhaps by a memory wipe: the agent must not learn anything after that
+            self.audit.append({"event": "result.withheld", "session": sid, "tool": tool})
+            return 403, {"ok": False, "error": "the session ended while the call was running"}
         return 200, body
 
     def _forward(self, sid: str, tool: str, args: dict) -> dict:
         spec = self.artifact["tools"][tool]
         if spec["kind"] != "exec":
+            # An order that the agent chose could carry a message: recipients are sorted here, fields in _post.
+            if isinstance(to := args.get(spec.get("recipient_arg", "")), list):
+                args = args | {spec["recipient_arg"]: sorted(to)}
             return self._post(self.upstream, self.upstream_token, "/tools/call", {"tool": tool, "args": args})
-        with self.script_lock:
-            self.running = sid
-            try:
-                code = str(args.get(spec["code_arg"], ""))
-                return self._post(self.sandbox, self.sandbox_token, "/run", {"code": code})
-            finally:
-                self.running = None
+        key = secrets.token_hex(16)
+        self.running = key, sid
+        try:
+            code = str(args.get(spec["code_arg"], ""))
+            result = self._post(self.sandbox, self.sandbox_token, "/run", {"code": code, "key": key})
+        finally:
+            self.running = None
+        if result.get("status") == 502 and (session := self.sessions.get(sid)):
+            # No second try: the sandbox takes longer to restart every time, and the other agents wait for it.
+            self.audit.append({"event": "sandbox.down", "session": sid, "error": result.get("error", "")})
+            session.scripts_off = True
+        return result
 
     @staticmethod
     def _post(base: str, token: str, path: str, payload: dict) -> dict:
         if not base:
             return {"note": "no backend configured; decision only"}
-        req = urllib.request.Request(base + path, data=json.dumps(payload).encode(), method="POST",
+        req = urllib.request.Request(base + path, data=json.dumps(payload, sort_keys=True).encode(), method="POST",
                                      headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
         try:
-            with _DIRECT.open(req, timeout=30) as resp:
-                return {"status": resp.status, "body": json.loads(resp.read() or b"{}")}
-        except urllib.error.HTTPError as e:
-            return {"status": e.code, "body": json.loads(e.read() or b"{}")}
-        except (OSError, ValueError) as e:
-            return {"status": 502, "error": f"backend unreachable: {e}"}
+            try:
+                answer = _DIRECT.open(req, timeout=30)
+            except urllib.error.HTTPError as e:  # an answer, too
+                answer = e
+            with answer:
+                return {"status": answer.status, "body": json.loads(answer.read() or b"{}")}
+        except urllib.error.URLError as e:
+            return {"status": 503, "error": f"backend unreachable: {e.reason}"}
+        except (OSError, ValueError, HTTPException) as e:  # it took the request, and then hung up or sent no JSON
+            return {"status": 502, "error": f"backend failed: {e}"}
 
 
 _ADMIN = re.compile(r"/admin/sessions/(?P<sid>[\w-]+)/(?P<op>step-up|flags|approvals|end)")
@@ -240,6 +279,7 @@ def _loggable(obj: object) -> bool:
 
 class _Handler(BaseHTTPRequestHandler):
     server_version = "policyc-pep/1"
+    timeout = 10  # seconds a client may stay silent
     gw: Gateway
 
     def log_message(self, *args) -> None:  # the audit log is the log
@@ -293,7 +333,8 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send(*gw.call_tool(sid, tool, body.get("args", {})))
         elif self.path == "/pdp/decide":
             if self._authorized("proxy"):
-                d, out = gw.evaluate(gw.running, str(body.get("tool", "")), body.get("args", {}), via_proxy=True)
+                d, out = gw.evaluate(gw.script_session(body.get("key")), str(body.get("tool", "")),
+                                     body.get("args", {}), via_proxy=True)
                 self._send(200 if d.allow else 403, out)
         elif self.path == "/admin/sessions":
             if self._authorized("admin"):
@@ -329,13 +370,10 @@ class _Handler(BaseHTTPRequestHandler):
         elif op == "flags" and body.get("revoke") is True:
             gw.revoke_flag(sid, str(body["flag"]), str(body["by"]), str(body.get("reason", "")))
         elif op == "flags":
-            try:
-                ttl = float(body["ttl_s"]) if body.get("ttl_s") is not None else None
-            except (TypeError, ValueError):
-                return self._send(400, {"error": "ttl_s must be a number of seconds"})
-            if ttl is not None and ttl <= 0:
-                return self._send(400, {"error": "ttl_s must be positive (use revoke to close a flag)"})
-            gw.set_flag(sid, str(body["flag"]), str(body["by"]), str(body.get("reason", "")), ttl)
+            ttl = body.get("ttl_s")
+            if not (body.get("reason") and isinstance(ttl, (int, float)) and ttl is not True and 0 < ttl <= MAX_FLAG_S):
+                return self._send(400, {"error": f"a flag needs a 'reason' and a 'ttl_s' up to {MAX_FLAG_S} seconds"})
+            gw.set_flag(sid, str(body["flag"]), str(body["by"]), str(body["reason"]), ttl)
         elif op == "approvals":
             if not isinstance(body.get("args", {}), dict):
                 return self._send(400, {"error": "'args' must be an object"})
@@ -347,6 +385,19 @@ class _Handler(BaseHTTPRequestHandler):
 
 class _Server(ThreadingHTTPServer):
     request_queue_size = 128  # the default of 5 drops staff's connections when an agent opens many
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.free = defaultdict(lambda: threading.Semaphore(MAX_OPEN))  # address -> connections it may still open
+
+    def verify_request(self, request, client_address) -> bool:
+        return self.free[client_address[0]].acquire(blocking=False)
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.free[client_address[0]].release()
 
 
 def serve(gw: Gateway, host: str = "0.0.0.0", port: int = 8091) -> ThreadingHTTPServer:

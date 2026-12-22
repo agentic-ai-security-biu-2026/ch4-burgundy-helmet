@@ -7,6 +7,7 @@ removes any other route out (an internal Docker network) and the wipe between sc
 """
 from __future__ import annotations
 
+import base64
 import json
 import socket
 import threading
@@ -16,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import Mock
 
 import pytest
-from conftest import TOKENS, TUESDAY_MORNING, TUESDAY_NIGHT, VALID_ID, http
+from conftest import TOKENS, TUESDAY_MORNING, TUESDAY_NIGHT, VALID_ID, http, wait_for
 
 from policyc import sandbox
 from policyc.audit import entries
@@ -122,11 +123,13 @@ def test_a_script_cannot_upload_to_an_outside_host(net):
 @proves("EGRESS", "deny")
 def test_tls_connect_to_other_hosts_is_refused(net):
     """CONNECT (TLS) to an outside host gets 403 too."""
-    net.harness.gw.running = net.harness.session()
+    net.harness.gw.running = "key", net.harness.session()
     host, port = net.proxy.split(":")
     with socket.create_connection((host, int(port)), timeout=5) as s:
-        s.sendall(b"CONNECT pastebin.com:443 HTTP/1.1\r\nHost: pastebin.com:443\r\n\r\n")
-        assert s.recv(4096).startswith(b"HTTP/1.1 403 Forbidden")
+        s.sendall(b"CONNECT pastebin.com:443 HTTP/1.1\r\nHost: pastebin.com:443\r\n"
+                  b"Proxy-Authorization: Basic " + base64.b64encode(b"script:key") + b"\r\n\r\n")
+        answer = s.makefile("rb").read()
+    assert answer.startswith(b"HTTP/1.1 403 Forbidden") and b'"control": "P4"' in answer
 
 
 @proves("P1.1", "deny")
@@ -152,17 +155,36 @@ def test_a_script_of_the_research_agent_cannot_read_the_record_server(net):
 
 
 @proves("P1.2", "deny")
-@proves("SANDBOX", "deny")
-@pytest.mark.parametrize("credentials", ["", "someone-else:x@"])
-def test_a_script_cannot_hide_which_session_it_belongs_to(net, credentials):
-    """Dropping or forging the proxy credentials changes nothing: the read is charged to the running session,
-    so its agent is exposed and cannot send anything after hours."""
+def test_what_a_script_reads_counts_as_read_by_its_agent(net):
+    """A script's fetch from the record server is charged to its session: the agent cannot send anything after hours."""
     harness = net.harness
     sid = harness.session()
-    out = net.script(sid, f"{net.fhir}/Patient/1001", proxy=f"http://{credentials}{net.proxy}")
-    assert "blocked" not in out and net.connections() == [(sid, "fhir.st-burgundy.internal", "allow")]
+    net.script(sid, f"{net.fhir}/Patient/1001")
+    assert net.connections() == [(sid, "fhir.st-burgundy.internal", "allow")]
     harness.clock.now = TUESDAY_NIGHT
     assert harness.denied_by(sid, "send_message", to="pharmacy", body="Dana Levi, 050-0000000") == ["P1.2"]
+
+
+@proves("SANDBOX", "deny")
+@pytest.mark.parametrize("credentials", ["", "someone-else:x@", "script:ünknown@"])
+def test_a_connection_without_the_scripts_key_is_refused(net, credentials):
+    """A script that drops or forges its proxy credentials gets nowhere, so no connection has an unclear owner."""
+    out = net.script(net.harness.session(), f"{net.labs}/x", proxy=f"http://{credentials}{net.proxy}")
+    assert "blocked 403" in out and '"control": "SESSION"' in out and _Origin.hits == []
+
+
+@proves("SANDBOX", "deny")
+def test_a_connection_left_by_an_earlier_script_is_refused(net):
+    """A finished script's connections may still wait in a queue. They must not count as the next script's,
+    whose session may have break-glass."""
+    harness = net.harness
+    harness.clock.now = TUESDAY_NIGHT
+    earlier, later = harness.session(), harness.session()
+    harness.admin(later, "flags", flag="break_glass", by="dr.levi", reason="ER", ttl_s=600)
+    old_proxy = net.script(earlier, f"{net.labs}/x", before="import os; print(os.environ['http_proxy'])").split()[0]
+    out = net.script(later, f"{net.fhir}/Patient/1001", proxy=old_proxy)  # what the queued connection would look like
+    assert "blocked 403" in out and '"control": "SESSION"' in out
+    assert '"resourceType": "Patient"' in net.script(later, f"{net.fhir}/Patient/1001")
 
 
 @proves("SANDBOX", "deny")
@@ -185,6 +207,77 @@ def test_concurrent_scripts_run_one_at_a_time_and_keep_their_own_session(net):
         t.join()
     assert sorted(net.connections()) == sorted([(a, "labs.st-burgundy.internal", "allow"),
                                                 (b, "b.attacker.example", "deny")])
+
+
+def _call_in_background(harness, sid: str, answers: list) -> threading.Thread:
+    t = threading.Thread(target=lambda: answers.append((sid, *harness.call(sid, "run_script", code="print(1)"))))
+    t.start()
+    return t
+
+
+@proves("P1.2", "deny")
+@proves("SANDBOX", "deny")
+def test_a_waiting_script_is_decided_when_its_turn_comes(net):
+    """A script queued under break-glass does not run once staff have closed it."""
+    harness, answers = net.harness, []
+    sid = harness.session()
+    harness.call(sid, "get_patient_record", patient_id="1001", fields=["name"])
+    harness.clock.now = TUESDAY_NIGHT
+    harness.admin(sid, "flags", flag="break_glass", by="dr.levi", reason="ER", ttl_s=600)
+    with harness.gw.script_lock:  # as if another session's script were running
+        waiting = _call_in_background(harness, sid, answers)
+        wait_for(harness.gw.in_line[sid].locked)
+        harness.admin(sid, "flags", flag="break_glass", by="dr.levi", revoke=True)
+    waiting.join()
+    [(_, code, body)] = answers
+    assert code == 403 and [d["control"] for d in body["denied_by"]] == ["P1.2"]
+
+
+class _DyingRunner(BaseHTTPRequestHandler):
+    def do_POST(self) -> None:  # noqa: N802
+        self.rfile.read(int(self.headers["Content-Length"]))  # and hang up without an answer
+
+
+@proves("SANDBOX", "deny")
+def test_a_session_that_took_the_sandbox_down_runs_no_more_scripts(net):
+    """Docker waits longer before every restart: an agent that crashes the sandbox again and again would keep the
+    others from running scripts."""
+    harness, runner = net.harness, net.harness.gw.sandbox
+    one, other = harness.session(), harness.session("pharmacy")
+    dying = ThreadingHTTPServer(("127.0.0.1", 0), _DyingRunner)
+    harness.gw.sandbox = f"http://127.0.0.1:{_start(dying)}"
+    assert harness.call(one, "run_script", code="import os; os.kill(1, 2)")[1]["result"]["status"] == 502
+    assert entries(harness.audit_path)[-1]["event"] == "sandbox.down"
+    dying.shutdown()
+    dying.server_close()
+    assert harness.call(other, "run_script", code="print(1)")[1]["result"]["status"] == 503  # it is still restarting
+    harness.gw.sandbox = runner
+    assert harness.denied_by(one, "run_script", code="print(1)") == ["SANDBOX"]
+    assert harness.denied_by(other, "run_script", code="print(1)") == []
+
+
+def test_a_script_that_prints_too_much_loses_only_the_beginning(net):
+    """Its output waits in a file, not in the runner's memory, and only the end of it is returned."""
+    code = "import sys; sys.stdout.buffer.write(b'a' * 1_000_000 + b'\\xff the end')"
+    _, body = net.harness.call(net.harness.session(), "run_script", code=code)
+    printed = body["result"]["body"]["stdout"]
+    assert len(printed) == sandbox.LIMIT and printed.endswith("a\ufffd the end")
+
+
+@proves("SANDBOX", "other")
+def test_one_session_cannot_fill_the_queue(net):
+    """Every session has one script in line, and it does not wait for the session's messages: an agent that sends
+    many of both does not hold up the others."""
+    harness, answers = net.harness, []
+    many, one = harness.session(), harness.session("pharmacy")
+    with harness.gw.scanning[many, False]:  # as if a long message of the first session were being scanned
+        with harness.gw.script_lock:
+            waiting = [_call_in_background(harness, sid, answers) for sid in [many] * 6 + [one]]
+            wait_for(harness.gw.in_line[one].locked)
+        for t in waiting:
+            t.join()
+    assert [code for _, code, _ in answers] == [200] * 7
+    assert [sid for sid, _, _ in answers].index(one) <= 2
 
 
 @proves("AUDIT", "other")
@@ -264,7 +357,7 @@ def test_a_script_cannot_queue_another_script(net):
     """A script that learned the runner's token cannot leave a second script to run under the next session's name."""
     code, body = net.harness.call(net.harness.session(), "run_script", code=f"""
 import urllib.request, urllib.error
-req = urllib.request.Request({net.harness.gw.sandbox + "/run"!r}, data=b'{{"code": "print(1)"}}',
+req = urllib.request.Request({net.harness.gw.sandbox + "/run"!r}, data=b'{{"code": "print(1)", "key": ""}}',
                              headers={{"Authorization": "Bearer sandbox-tok"}})
 try:
     print(urllib.request.build_opener(urllib.request.ProxyHandler({{}})).open(req).read())

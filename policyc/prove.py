@@ -110,7 +110,9 @@ def _exception(c: dict) -> tuple[list[Edit], list[Edit]]:
                      grant(f"{role} step-up for no call in particular", role=role, age=0, bound="")]
         return [grant(f"{role} step-up {limit}s ago", role=role, age=limit, bound="this")], near
     if c["type"] == "session_flag":
-        return [grant(f"{c['flag']} is active", flag=c["flag"])], [grant("another flag is active", flag="another")]
+        return [grant(f"{c['flag']} is active for one more second", flag=c["flag"], left=1)], [
+            grant(f"{c['flag']} has just ended", flag=c["flag"], left=0),
+            grant("another flag is active", flag="another", left=1)]
     if c["type"] == "human_approval":
         return [grant("the call is approved", bound="this")], [grant("another call is approved", bound="another")]
     raise ValueError(f"cannot generate cases for exception {c['type']!r}")
@@ -158,7 +160,8 @@ def _denied_by(artifact: dict, case: Case) -> list[str]:
             session.step_ups.append({"role": g["role"], "user": "generated", "at": case.at - g["age"],
                                      **(call if g["bound"] else {})})
         elif g["type"] == "session_flag":
-            session.flags[g["flag"]] = {"by": "generated", "reason": "", "at": case.at, "expires": None}
+            session.flags[g["flag"]] = {"by": "generated", "reason": "", "at": case.at,
+                                        "expires": case.at + g["left"]}
         else:
             session.approvals.append({"by": "generated", "at": case.at, **call})
     return [d["control"] for d in decide(artifact, case.tool, case.args, session, case.at).denials]

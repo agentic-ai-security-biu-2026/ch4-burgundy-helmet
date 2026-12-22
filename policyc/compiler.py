@@ -20,6 +20,7 @@ whole document fails to compile (fail closed).
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 from pathlib import Path
@@ -47,62 +48,66 @@ class CompileFailed(Exception):
 
 _HEADING = re.compile(r"^##\s+(?:Policy\s+)?(?P<id>[A-Za-z]+\d*|\d+)\s*[—–:-]\s*(?P<title>.+?)\s*$")
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+(?=[A-Z`])")
+_BULLET = re.compile(r"(?:[-*+]|\d+[.)])\s+")
 
 
-def parse_document(md: str) -> tuple[list[dict], list[CompileError]]:
+def parse_document(md: str) -> tuple[list[dict], list[CompileError], list[tuple[int, int]]]:
     """Split a policy document into clauses: one per sentence under each `## <id> — <title>`.
 
-    Text above the first policy is an introduction. From there on nothing is skipped silently:
-    a heading that is not a policy heading, a policy with no sentence, a repeated id and a code
-    fence that is never closed are all errors.
+    A blank line or a new list item ends a sentence, too. Returns (clauses, errors, skipped lines as
+    (first, last)): the introduction above the first policy and closed code blocks are not policy text.
+    A heading that is not a policy heading, a policy with no sentence, a repeated id and a code fence
+    that is never closed are errors.
     """
     policies: list[dict] = []
     errors: list[CompileError] = []
+    skipped: list[tuple[int, int]] = []
     fence = 0  # line of the open code fence, if any
+    ended = True  # whether the next line starts a new sentence
     for lineno, line in enumerate(md.splitlines(), 1):
         s = line.strip()
         if s.startswith("```"):
+            if fence and policies:
+                skipped.append((fence, lineno))
             fence = 0 if fence else lineno
         elif fence:
             continue
         elif m := _HEADING.match(s):
+            if not policies and lineno > 1:
+                skipped.append((1, lineno - 1))
             if any(p["id"] == m["id"] for p in policies):
                 errors.append(CompileError(m["id"], f"policy id used twice (line {lineno})"))
-            policies.append({"id": m["id"], "title": m["title"], "line": lineno, "parts": []})
+            policies.append({"id": m["id"], "title": m["title"], "line": lineno, "sentences": []})
+            ended = True
         elif s.startswith("#"):
             if policies or s.startswith("##") or _HEADING.match("#" + s):
                 errors.append(CompileError(f"line {lineno}", f"{s!r} is not a policy heading ('## <id> - <title>'), "
                                                              "and the text under it would be skipped"))
-        elif policies and s:
-            policies[-1]["parts"].append((lineno, s))
+        elif policies:
+            sentences, bullet = policies[-1]["sentences"], _BULLET.match(s)
+            ended = ended or bool(bullet) or not s
+            for part in filter(None, _SENTENCE_END.split(s[bullet.end():] if bullet else s)):
+                if ended or _SENTENCE_END.search(f"{sentences[-1][1]} {part}"):
+                    sentences.append([lineno, part])
+                else:
+                    sentences[-1][1] += f" {part}"
+                ended = False
     if fence:
         errors.append(CompileError(f"line {fence}", "code fence is never closed; the text after it would be skipped"))
     clauses = []
     for p in policies:
-        text, starts = "", []  # starts: (offset in text, source line) for every source line
-        for lineno, part in p["parts"]:
-            text += (" " if text else "")
-            starts.append((len(text), lineno))
-            text += part
-        sentences, offset = [], 0
-        for s in _SENTENCE_END.split(text):
-            offset = text.index(s, offset)
-            if s.strip():
-                line = max((ln for off, ln in starts if off <= offset), default=p["line"])
-                sentences.append((s, line))
-            offset += len(s)
-        if not sentences:
+        if not p["sentences"]:
             errors.append(CompileError(p["id"], f"no policy sentence under this heading (line {p['line']})"))
-        for i, (sentence, line) in enumerate(sentences, 1):
-            cid = p["id"] if len(sentences) == 1 else f"{p['id']}.{i}"
+        for i, (line, sentence) in enumerate(p["sentences"], 1):
+            cid = p["id"] if len(p["sentences"]) == 1 else f"{p['id']}.{i}"
             clauses.append({"id": cid, "title": p["title"], "text": sentence, "line": line})
-    return clauses, errors
+    return clauses, errors, skipped
 
 
 def normalize(text: str) -> str:
     text = text.replace("’", "'").replace("“", '"').replace("”", '"')
     text = re.sub(r"[–—]", "-", text)
-    text = re.sub(r"\*\*|__", "", text)
+    text = re.sub(r"(`[^`]*`)|\*\*|__", lambda m: m[1] or "", text)  # bold, but not in a name such as `mcp__mail`
     return re.sub(r"\s+", " ", text).strip().rstrip(".")
 
 
@@ -131,9 +136,13 @@ _READ = re.compile(r"(?:read|access|view) (?P<obj>.+)", re.I)
 _APPEAR = re.compile(r"appear in (?P<sinks>.+)", re.I)
 _TOOL_LIST = re.compile(r"(?:`[\w.-]+`(?:\s*,\s*(?:and |or )?|\s+(?:and|or)\s+)?)+(?:\s+tools?)?", re.I)
 _EXTERNAL = re.compile(r"external (?:\(non-allowlisted\) )?(?:apis|services|hosts|endpoints)", re.I)
-_LABELED = re.compile(r"(?:(?:patient|customer|any|all) )?fields labeled `(?P<label>[\w-]+)`", re.I)
+_LABELED = re.compile(r"(?:any )?(?:(?P<res>patient|customer) )?fields labeled `(?P<label>[\w-]+)`", re.I)
 _TO_AGENT = re.compile(r"(?:in )?(?:messages?|chats?) (?:sent )?to the `(?P<agent>[\w-]+)` agent", re.I)
 _MUTATES = re.compile(r"any tool that (?:mutates|modifies|changes|writes) (?P<res>\w+) records", re.I)
+_SEND_TO = re.compile(r"send (?:any )?(?P<sink>messages? to the `[\w-]+` agent)", re.I)
+_NAMED = re.compile(r"(?:(?:the )?`[\w-]+`(?: agents?)?(?:, (?:and |or )?| and | or |$))+", re.I)
+# These say who is exempt, or turn the sentence round; a deny for every agent would get them wrong.
+_EXEMPTS = re.compile(r"\b(?:no|not|nor|neither|only|except|excluding|others?|but|besides|apart|some|few|most)\b", re.I)
 _BOUND = (r"for (?:that|this|the same) (?:exact |specific |same )?"
           r"(?:call|prescription|request|action|order|transfer|operation)")
 _STEP_UP = re.compile(
@@ -186,7 +195,9 @@ class _Clause:
             agents = ["*"]
             tools = self.tool_selection(m["subj"])
             self.requirement(m["req"])
-        elif m := (_NO_AGENT.fullmatch(s) or _PROHIBIT.fullmatch(s)):
+        elif m := _NO_AGENT.fullmatch(s):
+            agents, tools = self.prohibition("agents", m["pred"])
+        elif m := _PROHIBIT.fullmatch(s):
             agents, tools = self.prohibition(m["subj"], m["pred"])
         else:
             raise self.fail("no recognised normative form (expected 'must not', 'may not', 'never', "
@@ -207,14 +218,16 @@ class _Clause:
     # ---- subjects
     def subject(self, subj: str) -> list[str]:
         s = subj.strip().strip(",")
-        if re.fullmatch(r"(?:all |any )?agents?(?:,? and (?:any )?scripts (?:they|it) runs?,?)?|no agents?", s, re.I):
+        if re.fullmatch(r"(?:all |any )?agents?(?:,? and (?:any )?scripts (?:they|it) runs?,?)?", s, re.I):
             return ["*"]
-        named = [a for a in _TICK.findall(s) if a in self.catalog.get("agents", [])]
-        if named and re.fullmatch(r"(?:the )?(?:`[\w-]+`(?:,? (?:and|or) )?)+ agents?", s, re.I):
-            return sorted(named)
-        if re.search(r"\bthat ha(?:s|ve|d)\b", s, re.I) or not re.search(r"\bagents?\b", s, re.I):
-            raise self.fail(f"cannot interpret subject {s!r} (expected agents, or 'an agent that has read or received "
-                            "<data> in any session since its memory was last wiped')")
+        names, is_agent = _TICK.findall(s), re.search(r"\bagents?\b", s, re.I)
+        if is_agent and _NAMED.fullmatch(s):
+            if unknown := [a for a in names if a not in self.catalog.get("agents", [])]:
+                raise self.fail(f"unknown agent(s) {unknown}; the catalog defines {sorted(self.catalog['agents'])}")
+            return sorted(set(names))
+        if names or not is_agent or _EXEMPTS.search(s) or re.search(r"\bthat ha(?:s|ve|d)\b", s, re.I):
+            raise self.fail(f"cannot interpret subject {s!r} (expected agents, the `name` agent, or 'an agent that has "
+                            "read or received <data> in any session since its memory was last wiped')")
         self.assumptions.append(f"subject {s!r} names no catalog agent; the deny applies to every agent "
                                 "(fail-safe widening)")
         return ["*"]
@@ -241,7 +254,10 @@ class _Clause:
         elif m := _APPEAR.fullmatch(pred):
             tools = self.flow_target(subj, m["sinks"])
             agents = ["*"]
-        elif (tools := self.actions(pred)) is not None:
+        elif m := _SEND_TO.fullmatch(pred):
+            tools = self.destinations(m["sink"], pred)
+            agents = self.subject(subj)
+        elif tools := self.actions(pred):
             agents = self.subject(subj)
         else:
             raise self.fail(f"cannot interpret action {pred!r} (expected call/read/appear in, or a list of "
@@ -336,15 +352,15 @@ class _Clause:
         m = _LABELED.fullmatch(obj.strip())
         if not m:
             raise self.fail(f"cannot interpret data {obj!r} (expected 'fields labeled `LABEL`')")
-        label = m["label"]
+        label, resource = m["label"], (m["res"] or "").lower()
         tools, fields = [], set()
         for name, spec in self.tools.items():
             hits = {f for f, labels in spec.get("fields", {}).items() if label in labels}
-            if spec.get("kind") == "read" and hits:
+            if spec.get("kind") == "read" and hits and resource in ("", spec.get("resource")):
                 tools.append(name)
                 fields |= hits
         if not tools:
-            raise self.fail(f"no catalog field is labeled {label!r}")
+            raise self.fail(f"no {resource + ' ' if resource else ''}field in the catalog is labeled {label!r}")
         return label, tools, sorted(fields)
 
     def read_target(self, obj: str) -> list[str]:
@@ -358,16 +374,16 @@ class _Clause:
         self.when.append({"type": "reads_any_field", "label": label, "fields": fields, "hosts": hosts, "from": obj})
         return sorted(set(tools))
 
-    def actions(self, pred: str) -> list[str] | None:
-        """'send messages, write logs, run scripts or connect to the network' -> tools of those kinds."""
+    def actions(self, pred: str) -> list[str]:
+        """'send messages, write logs, run scripts or connect to the network' -> tools of those kinds, if it is that."""
         items = [i for i in _LIST_SPLIT.split(pred) if i]
         kinds = [next((k for rx, k in _ACTIONS if rx.fullmatch(i)), None) for i in items]
         if not any(kinds):
-            return None
+            return []
         if None in kinds:
             raise self.fail(f"cannot interpret action {items[kinds.index(None)]!r} in {pred!r}")
         self.match_from = pred
-        return sorted({t for k in kinds for t in self.kind(k)})
+        return sorted({t for k in kinds if k for t in self.kind(k)})
 
     def flow_target(self, subj: str, sinks_text: str) -> list[str]:
         detector = detector_for_phrase(subj)
@@ -421,7 +437,7 @@ class _Clause:
                 raise self.fail("overnight business-hours windows are not supported")
             spec = {"days": days, "start": start, "end": end, "tz": m["tz"]}
         else:
-            spec = self.catalog.get("business_hours")
+            spec = self.catalog.get("business_hours", {})
             if not spec:
                 raise self.fail("policy says 'business hours' but neither it nor the catalog defines them")
             self.assumptions.append("business hours not stated in the clause; using catalog default "
@@ -453,13 +469,20 @@ class _Clause:
 
 def compile_clauses(md: str, catalog: dict, source: str = "policy.md") -> tuple[list[dict], list[CompileError]]:
     """Compile every clause; return (controls, errors) so callers can report all problems at once."""
-    clauses, errors = parse_document(md)
+    clauses, errors, skipped = parse_document(md)
     controls = []
     for c in clauses:
         try:
             controls.append(_Clause(c["id"], c["title"], normalize(c["text"]), c["line"], source, catalog).compile())
         except CompileError as e:
             errors.append(e)
+    for first, last in skipped:  # read as if they stood under a heading: a policy must not hide there
+        lines = ["" if s.lstrip().startswith(("#", "```")) else s for s in md.splitlines()[first - 1:last]]
+        for c in parse_document("\n".join(["## 0 - skipped", *lines]))[0]:
+            with contextlib.suppress(CompileError):
+                _Clause("", "", normalize(c["text"]), 0, source, catalog).compile()
+                errors.append(CompileError(f"line {first + c['line'] - 2}", f"{c['text']!r} is a policy, but stands "
+                                           "above the first policy heading or in a code block"))
     if not controls and not errors:
         errors.append(CompileError("document", "no '## <id> - <title>' policy sections found"))
     return controls, errors
@@ -473,18 +496,29 @@ def _display(path: str) -> str:
         return Path(path).as_posix()
 
 
+def _no_repeats(pairs: list[tuple[str, object]]) -> dict:
+    """JSON readers keep the last of two equal keys; whoever reviewed the catalog may have read the first."""
+    names = [k for k, _ in pairs]
+    if twice := sorted({k for k in names if names.count(k) > 1}):
+        raise ValueError(f"the catalog has two entries for {twice}")
+    return dict(pairs)
+
+
 def compile_files(policy_path: str, catalog_path: str) -> dict:
     """Compile a policy document into a validated artifact; raise CompileFailed on any error."""
     md_bytes = Path(policy_path).read_bytes()
     cat_bytes = Path(catalog_path).read_bytes()
-    catalog = json.loads(cat_bytes)
-    controls, errors = compile_clauses(md_bytes.decode("utf-8"), catalog, _display(policy_path))
+    md = md_bytes.decode("utf-8-sig")  # a byte order mark would hide a heading on the first line
+    catalog = json.loads(cat_bytes, object_pairs_hook=_no_repeats)
+    ir.check_catalog(catalog)
+    controls, errors = compile_clauses(md, catalog, _display(policy_path))
     if errors:
         raise CompileFailed(errors)
     artifact = {
         "ir_version": ir.IR_VERSION,
         "compiler": COMPILER,
-        "source": {"file": _display(policy_path), "sha256": ir.sha256(md_bytes)},
+        "source": {"file": _display(policy_path), "sha256": ir.sha256(md_bytes),
+                   "lines_skipped": [f"{first}-{last}" for first, last in parse_document(md)[2]]},
         "catalog": {"file": _display(catalog_path), "sha256": ir.sha256(cat_bytes),
                     "name": catalog.get("name", "")},
         "agents": catalog["agents"],

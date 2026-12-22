@@ -7,10 +7,6 @@ from pathlib import Path
 from . import ir
 
 
-def controls_json(artifact: dict) -> str:
-    return json.dumps(artifact, indent=2, ensure_ascii=False) + "\n"
-
-
 def openshell_yaml(artifact: dict) -> str | None:
     """OpenShell-shaped sandbox boundary (pattern H) for every egress allowlist on net.connect."""
     allow = [(h, c["id"]) for c in artifact["controls"] if "net.connect" in c["match"]["tools"]
@@ -36,7 +32,15 @@ def report(artifact: dict) -> str:
     """Human-readable clause -> control table printed after a successful compile."""
     out = [f"compiled {len(artifact['controls'])} control(s) from {artifact['source']['file']} "
            f"-> sha256 {ir.digest(artifact)[:16]}"]
-    for c in artifact["controls"]:
+    tools, controls = artifact["tools"], artifact["controls"]
+    labels = {lab for spec in tools.values() for labs in spec.get("fields", {}).values() for lab in labs}
+    guarded = {t for c in controls for t in c["match"]["tools"]}
+    mentioned = {x.get("label") for c in controls for x in c["when"]}
+    for what, rest in (("lines that are not policies", artifact["source"]["lines_skipped"]),
+                       ("tools that no control guards", sorted(set(tools) - guarded)),
+                       ("labels that no policy mentions", sorted(labels - mentioned))):
+        out.append(f"{what}: {', '.join(rest) or 'none'}")
+    for c in controls:
         agents = ",".join(c["match"]["agents"])
         out.append(f"\n[{c['id']}] {c['title']}  ({c['source']['file']}:{c['source']['line']})")
         out.append(f"  deny  tools={','.join(c['match']['tools'])} agents={agents}")
@@ -54,11 +58,11 @@ def report(artifact: dict) -> str:
 def write_all(artifact: dict, out_dir: str | Path) -> list[Path]:
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    files = {"controls.json": controls_json(artifact), "lab.env": lab_env(artifact)}
+    files = {"controls.json": ir.text(artifact), "lab.env": lab_env(artifact)}
     if (yaml := openshell_yaml(artifact)) is not None:
         files["openshell-sandbox.yaml"] = yaml
     written = []
     for name, text in files.items():
-        (out / name).write_text(text, encoding="utf-8")
+        (out / name).write_bytes(text.encode())  # bytes: the same digest on every platform
         written.append(out / name)
     return written

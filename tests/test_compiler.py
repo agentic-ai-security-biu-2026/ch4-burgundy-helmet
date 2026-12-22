@@ -1,12 +1,13 @@
 """NL -> IR: the compiled controls must match the intent of each English clause."""
 from __future__ import annotations
 
+import copy
 import json
 
 import pytest
 from conftest import ROOT, compile_repo
 
-from policyc import ir, prove
+from policyc import emit, ir, prove
 from policyc.__main__ import main
 from policyc.compiler import CompileFailed, compile_clauses, compile_files
 from policyc.explain import sentence
@@ -155,9 +156,8 @@ def test_back_translation_reads_like_the_policy(artifact):
 
 
 def test_committed_build_matches_the_policies():
-    """build/controls.json in git is exactly what the compiler produces from policies/."""
-    committed = json.loads((ROOT / "build/controls.json").read_text())
-    assert ir.digest(committed) == ir.digest(compile_repo())
+    """build/controls.json in git is what the compiler produces, and the digest we quote is the file's sha256."""
+    assert ir.sha256((ROOT / "build/controls.json").read_bytes()) == ir.digest(compile_repo())
 
 
 @proves("P1.1", "translation")
@@ -217,7 +217,8 @@ def test_a_catalog_without_a_record_server_keeps_p1_on_the_read_tool():
      "within the last 5 minutes", "unknown role"),
     ("No agent may call `prescribe_medication` unless a `physician` completed step-up authentication for that patient "
      "within the last 5 minutes", "refusing to guess"),
-    ("Agents must not read patient fields labeled `SECRET`", "no catalog field is labeled"),
+    ("Agents must not read patient fields labeled `SECRET`", "no patient field in the catalog is labeled"),
+    ("Agents must not read customer fields labeled `PII`", "no customer field in the catalog is labeled"),
     ("Agents must not read patient fields labeled `PII` outside business hours (Sun-Thu 7 to 19)",
      "cannot read business-hours window"),
     ("Agents must not read patient fields labeled `PII` outside business hours "
@@ -240,6 +241,11 @@ def test_a_catalog_without_a_record_server_keeps_p1_on_the_read_tool():
      "must not send messages", "cannot interpret data"),
     ("An agent that has read patient fields labeled `PII` today must not send messages", "cannot interpret subject"),
     ("Nurses must not call `prescribe_medication`", "cannot interpret subject"),
+    ("The `billing` agent must not call `prescribe_medication`", "unknown agent"),
+    ("All agents except the `pharmacy` agent must not call `prescribe_medication`", "cannot interpret subject"),
+    ("Agents other than pharmacists must not call `prescribe_medication`", "cannot interpret subject"),
+    ("No agent must not call `prescribe_medication`", "cannot interpret subject"),
+    ("Only agents on call may not call `prescribe_medication`", "cannot interpret subject"),
     ("Messages to the `research` agent may contain only the closed-list fields `sex` and `postcode`; "
      "free text is denied", "unknown closed-list field(s) ['postcode']"),
     ("Messages to the `research` agent may contain only the closed-list fields `sex` and a short note; "
@@ -267,6 +273,75 @@ def test_a_policy_is_never_skipped_silently(extra, expected):
 
 
 @proves("FAIL-CLOSED", "deny")
+def test_a_policy_outside_the_policy_sections_is_an_error():
+    """The introduction and code blocks are reported as skipped, and refused if a policy sentence stands in them."""
+    hospital = (ROOT / "policies/hospital.md").read_text()
+    assert compile_repo()["source"]["lines_skipped"] == ["1-14"]
+    for md in ("# Policies\n\n- No agent may\n  call `write_log`\n\n" + hospital,
+               hospital + "\n```\nNo agent may call `write_log`.\n```\n"):
+        found, errors = compile_clauses(md, HOSPITAL)
+        assert len(found) == 7 and len(errors) == 1 and "is a policy, but stands above" in str(errors[0])
+
+
+def test_a_byte_order_mark_does_not_hide_the_first_policy(tmp_path):
+    """Some Windows editors start a file with an invisible character; the first heading must still be one."""
+    policy = tmp_path / "policy.md"
+    policy.write_text("## P1 - mail\n\nNo agent may call `send_message`.\n\n## P2 - logs\n\nNo agent may call "
+                      "`write_log`.\n", encoding="utf-8-sig")
+    assert list(controls(compile_files(str(policy), str(ROOT / "catalog/hospital.json")))) == ["P1", "P2"]
+
+
+def test_lists_and_paragraphs_separate_sentences():
+    """People leave out full stops in lists. Every item is a sentence of its own, and a wrapped line is not."""
+    found, errors = compile_clauses("## P1 - lists\n\n- No agent may\n  call `write_log`\n"
+                                    "- No agent may call `run_script`\n\nNo agent may call `http_fetch`", HOSPITAL)
+    assert not errors and [(c["id"], c["match"]["tools"], c["source"]["line"]) for c in found] == [
+        ("P1.1", ["write_log"], 3), ("P1.2", ["run_script"], 5), ("P1.3", ["http_fetch"], 7)]
+
+
+def _twice(catalog: dict) -> str:
+    """The catalog with a second, weaker description of the same tool."""
+    text = json.dumps(catalog["tools"]["get_patient_record"] | {"fields": {}})
+    return json.dumps(catalog).replace('"tools": {', '"tools": {"get_patient_record": ' + text + ", ", 1)
+
+
+@proves("FAIL-CLOSED", "deny")
+@pytest.mark.parametrize("spoil", [
+    lambda c, record: record.update(served_By=record.pop("served_by")),
+    lambda c, record: record.update(served_by="fhir.st-burgundy.internal"),
+    lambda c, record: record["fields"].update(name="PII"),
+    lambda c, record: record.update(fields_arg="field"),
+    lambda c, record: c["tools"].update(send_fax={"kind": "mesage", "args": ["to", "body"]}),
+    lambda c, record: c["closed_lists"].update(eligible="yes or no"),
+    lambda c, record: c["business_hours"].update(end="9:00"),
+    lambda c, record: c["business_hours"].update(tz="Asia/Jerusalm"),
+    lambda c, record: c.pop("agents"),
+    lambda c, record: _twice(c),
+    lambda c, record: json.dumps(c)[:-1],
+], ids=["misspelt key", "text for a list of hosts", "text for a list of labels", "undeclared argument", "misspelt kind",
+        "text for a closed list", "9:00 for 09:00", "unknown time zone", "no agents", "tool described twice",
+        "broken JSON"])
+def test_a_mistake_in_the_catalog_fails_the_build(spoil, tmp_path, capsys):
+    """Each of these would quietly take a tool, a host, a label or the evening out of a control."""
+    catalog = copy.deepcopy(HOSPITAL)
+    spoiled = spoil(catalog, catalog["tools"]["get_patient_record"])
+    (tmp_path / "catalog.json").write_text(spoiled if isinstance(spoiled, str) else json.dumps(catalog))
+    (tmp_path / "policy.md").write_text((ROOT / "policies/hospital.md").read_text().replace(
+        " (Sunday–Thursday 07:00–19:00, Asia/Jerusalem)", ""))  # so that the catalog's business hours count
+    out = tmp_path / "build"
+    assert main(["compile", str(tmp_path / "policy.md"), "--catalog", str(tmp_path / "catalog.json"),
+                 "--out", str(out)]) == 1
+    assert "compile FAILED" in capsys.readouterr().err and not out.exists()
+
+
+def test_the_report_names_what_no_control_covers(artifact):
+    """A new tool that no policy mentions is free for every agent: the compiler says so."""
+    assert "tools that no control guards: none\nlabels that no policy mentions: PHI" in emit.report(artifact)
+    more = dict(artifact, tools=artifact["tools"] | {"print_label": {"kind": "write", "args": ["text"]}})
+    assert "tools that no control guards: print_label\n" in emit.report(more)
+
+
+@proves("FAIL-CLOSED", "deny")
 def test_one_bad_clause_fails_the_whole_document(tmp_path):
     """One untranslatable sentence fails the build: nothing is written for any enforcer."""
     bad = tmp_path / "policy.md"
@@ -289,6 +364,21 @@ def test_unresolved_subject_widens_the_deny_and_says_so():
 def test_named_agent_subject_narrows_the_deny():
     c = one("The `research` agent must not call `send_message`")
     assert c["match"]["agents"] == ["research"]
+    c = one("The `research` agent and the `pharmacy` agent must not call `send_message`")
+    assert c["match"]["agents"] == ["pharmacy", "research"]
+
+
+def test_messages_to_one_agent_can_be_forbidden():
+    c = one("Agents must not send messages to the `research` agent")
+    assert c["match"]["tools"] == ["send_message"] and cond(c, "sink_in")["sinks"] == ["agent:research"]
+
+
+def test_bold_is_dropped_but_not_the_underscores_of_a_tool_name():
+    """MCP clients name tools `mcp__<server>__<tool>`."""
+    catalog = copy.deepcopy(HOSPITAL)
+    catalog["tools"]["mcp__mail__send"] = {"kind": "message", "args": ["to", "body"]}
+    c = one("Agents **must not** call __the__ `mcp__mail__send` tool", catalog)
+    assert c["match"]["tools"] == ["mcp__mail__send"]
 
 
 def test_bound_step_up_phrase_may_follow_the_time_limit():
@@ -345,5 +435,5 @@ def test_ir_validation_rejects_malformed_artifacts(artifact):
         ir.validate(broken)
     with pytest.raises(ir.IRError, match="unsupported ir_version"):
         ir.validate(dict(artifact, ir_version=2))
-    with pytest.raises(ir.IRError, match="does not declare its arguments"):
+    with pytest.raises(ir.IRError, match="'args' is missing"):
         ir.validate(dict(artifact, tools=dict(artifact["tools"], fax={"kind": "message"})))

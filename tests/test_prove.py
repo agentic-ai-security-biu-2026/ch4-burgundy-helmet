@@ -26,12 +26,14 @@ def _play(harness: Harness, case: prove.Case) -> list[str]:
             code, _ = harness.admin(sid, "step-up", role=g["role"], user="dr.levi", **(call if g["bound"] else {}))
             clock.now = case.at
         else:
-            code, _ = harness.admin(sid, "flags", flag=g["flag"], by="dr.levi")
+            clock.now = case.at - 60 + g["left"]
+            code, _ = harness.admin(sid, "flags", flag=g["flag"], by="dr.levi", reason="ER", ttl_s=60)
+            clock.now = case.at
         assert code == 200
     if gw.artifact["tools"][case.tool].get("via") != "egress-proxy":
         return harness.denied_by(sid, case.tool, **case.args)
-    gw.running = sid
-    body = http(harness.base, "/pdp/decide", {"tool": case.tool, "args": case.args}, TOKENS["proxy"])[1]
+    gw.running = "key", sid
+    body = http(harness.base, "/pdp/decide", {"tool": case.tool, "args": case.args, "key": "key"}, TOKENS["proxy"])[1]
     return [d["control"] for d in body.get("denied_by", [])]
 
 

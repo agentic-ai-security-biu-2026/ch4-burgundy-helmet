@@ -33,6 +33,7 @@ import unicodedata
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import Any
 from urllib.parse import unquote
 
 MAX_DEPTH = 3       # nested encodings, e.g. hex inside base64 inside %-escapes
@@ -415,13 +416,19 @@ def _redact_text(text: str) -> str:
     return "".join(out) + text[last:]
 
 
-def redact(obj: object) -> object:
+def redact(obj: Any) -> Any:
     """Return a copy of `obj` with every detector hit replaced by a marker (keys and numbers too)."""
     if (s := _as_scannable(obj)) is not None:
         red = _redact_text(s)
         return obj if red == s else red
     if isinstance(obj, dict):
-        return {redact(k): redact(v) for k, v in obj.items()}
+        out = {}
+        for k, v in obj.items():
+            key = redact(k)
+            while key in out:  # two identifiers look alike now, and neither value may be lost
+                key += "+"
+            out[key] = redact(v)
+        return out
     if isinstance(obj, (list, tuple)):
         return [redact(v) for v in obj]
     return obj

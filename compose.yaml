@@ -68,6 +68,7 @@ services:
     environment:
       SANDBOX_TOKEN: ${SANDBOX_TOKEN:-demo-sandbox-token}
     networks: [sandbox-net]
+    tmpfs: ["/tmp:size=64m"]
     pids_limit: 64
     mem_limit: 256m
 

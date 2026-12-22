@@ -9,8 +9,10 @@ from __future__ import annotations
 import inspect
 import json
 import threading
+import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
@@ -122,11 +124,19 @@ def http(base: str, path: str, body: dict | None = None, token: str | None = Non
         return e.code, json.loads(e.read())
 
 
+def wait_for(condition: Callable[[], object]) -> None:
+    deadline = time.monotonic() + 5
+    while not condition():
+        assert time.monotonic() < deadline, "nothing happened for 5 seconds"
+        time.sleep(0.01)
+
+
 class Harness:
     """A running PEP plus helpers that play the agent and the hospital control plane."""
 
-    def __init__(self, gw: Gateway, base: str, clock: FakeClock, audit_path: Path):
-        self.gw, self.base, self.clock, self.audit_path = gw, base, clock, audit_path
+    def __init__(self, gw: Gateway, server, clock: FakeClock, audit_path: Path):
+        self.gw, self.server, self.clock, self.audit_path = gw, server, clock, audit_path
+        self.base = f"http://127.0.0.1:{server.server_address[1]}"
 
     def session(self, agent: str = "clinical-assistant") -> str:
         code, body = http(self.base, "/admin/sessions", {"agent": agent}, TOKENS["admin"])
@@ -157,6 +167,6 @@ def harness(artifact: dict, tmp_path: Path):
                  admin_token=TOKENS["admin"], proxy_token=TOKENS["proxy"], clock=clock, clock_label="test")
     server = serve(gw, host="127.0.0.1", port=0)
     threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
-    yield Harness(gw, f"http://127.0.0.1:{server.server_address[1]}", clock, audit_path)
+    yield Harness(gw, server, clock, audit_path)
     server.shutdown()
     server.server_close()

@@ -25,21 +25,23 @@ KINDS = ("translation", "deny", "allow")
 BUILT_IN = {
     "DEFAULT": "An agent, tool, argument or message recipient that is not in the compiled catalog is denied, and so "
                "is a URL that another parser could read differently.",
-    "SESSION": "A call without a live session (unknown, forged or ended) is denied.",
+    "SESSION": "A call without a live session (unknown, forged or ended) is denied, and an answer that arrives after "
+               "its session ended is withheld.",
     "TRUST": "Only the control plane (admin token) can create sessions or record step-ups, flags, approvals and "
-             "memory wipes; the agent, admin and proxy tokens are separate, checked on every request, and refused "
-             "when a script sends them.",
-    "FAIL-CLOSED": "A clause the compiler cannot translate exactly fails the whole build, and no part of the "
-                   "document is skipped silently; nothing is written and no enforcer starts.",
+             "memory wipes, and break-glass needs a reason and an end; the agent, admin and proxy tokens are "
+             "separate, checked on every request, and refused when a script sends them.",
+    "FAIL-CLOSED": "A clause the compiler cannot translate exactly, or a mistake in the catalog, fails the whole "
+                   "build, and no policy is skipped silently; nothing is written and no enforcer starts.",
     "EGRESS": "Scripts reach the network only through the egress proxy, which asks the PEP; if the PEP is "
               "unreachable the proxy refuses.",
-    "SANDBOX": "Scripts run one at a time. Every connection is charged to the session whose script is running, "
-               "whatever the script claims; a script cannot start another one, and nothing it leaves behind reaches "
-               "the next one (the wipe is proven by the end-to-end demo).",
+    "SANDBOX": "Scripts run one at a time, each with its own key. A connection without the running script's key is "
+               "refused, so none is charged to another session; a script cannot start another one, and nothing it "
+               "leaves behind reaches the next one (the wipe is proven by the end-to-end demo).",
     "TOPOLOGY": "The agent's network reaches only the PEP and the sandbox's only the PEP and the proxy (Docker "
                 "internal networks); proven by the end-to-end demo, not by unit tests.",
-    "AUDIT": "Every decision is written to a hash-chained log before anything is forwarded; edits, drops, reorders "
-             "and a cut-off end are detected, identifiers are redacted, and each denial quotes its English clause.",
+    "AUDIT": "Every decision, and everything staff do, is written to a hash-chained log before it takes effect; edits, "
+             "drops, reorders and a cut-off end are detected, identifiers are redacted, and each denial quotes its "
+             "English clause.",
 }
 
 

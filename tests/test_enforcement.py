@@ -2,19 +2,24 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import random
+import socket
 from datetime import datetime
+from email.message import Message
 from http.client import HTTPConnection
+from io import BytesIO
+from urllib.error import HTTPError, URLError
 
 import pytest
-from conftest import ROOT, TOKENS, TUESDAY_MORNING, TUESDAY_NIGHT, VALID_ID, http
+from conftest import ROOT, TOKENS, TUESDAY_MORNING, TUESDAY_NIGHT, VALID_ID, http, wait_for
 
-from policyc import detectors
+from policyc import detectors, pep
 from policyc.audit import AuditLog, entries
 from policyc.compiler import compile_clauses
 from policyc.detectors import scan
-from policyc.pdp import Session, decide
+from policyc.pdp import Session, args_digest, decide
 from policyc.pep import Gateway
 
 proves = pytest.mark.proves
@@ -122,11 +127,13 @@ def test_session_facts_in_the_request_are_refused(harness):
 
 
 @proves("TRUST", "deny")
-def test_flag_ttl_must_be_a_positive_number(harness):
-    """A zero or malformed TTL is refused instead of silently meaning 'forever'."""
-    sid = harness.session()
-    for ttl in (0, -5, "soon"):
-        assert harness.admin(sid, "flags", flag="break_glass", by="dr.levi", ttl_s=ttl)[0] == 400
+def test_break_glass_needs_a_reason_and_an_end(harness):
+    """Nobody can open break-glass without saying why, or for longer than 12 hours."""
+    sid, flag = harness.session(), {"flag": "break_glass", "by": "dr.levi"}
+    for ttl in (0, -5, "soon", "inf", "600", True, None, [600], 12 * 3600 + 1):
+        assert harness.admin(sid, "flags", **flag, reason="ER", ttl_s=ttl)[0] == 400, ttl
+    assert harness.admin(sid, "flags", **flag, reason="ER")[0] == 400
+    assert harness.admin(sid, "flags", **flag, ttl_s=600)[0] == 400
     assert harness.denied_by(sid, "get_patient_record", patient_id="1001", fields=["name"]) == ["P1.1"]
 
 
@@ -685,12 +692,94 @@ def test_a_long_message_is_scanned_before_the_gateway_is_locked(harness, monkeyp
 
     def spy(text):
         if len(text) > 1000:
-            seen.append((gw.lock.locked(), gw.audit.lock.locked(), gw.scanning[sid].locked()))
+            seen.append((gw.lock.locked(), gw.audit.lock.locked(), gw.scanning[sid, False].locked()))
         return scan_text(text)
 
     monkeypatch.setattr(detectors, "_find_top", spy)
     harness.call(sid, "send_message", to="research", body="MTIz NDU2 " * 200)
     assert seen == [(False, False, True)]  # and only one long message of a session is scanned at a time
+
+
+@proves("TRUST", "other")
+def test_open_connections_of_one_address_lock_nobody_else_out(harness, monkeypatch):
+    """Anyone can open connections and stay silent. One address gets only so many, and gets them back."""
+    monkeypatch.setattr(pep, "MAX_OPEN", 3)
+    idle = [socket.create_connection(harness.server.server_address, timeout=5) for _ in range(4)]
+    assert idle[3].recv(1) == b""  # closed at once
+    assert harness.server.verify_request(None, ("192.0.2.7", 1))  # a member of staff at another address
+    for s in idle:
+        s.close()
+
+    def served() -> bool:
+        with contextlib.suppress(OSError):
+            return bool(harness.session())
+        return False
+
+    wait_for(served)
+
+
+@proves("P1.2", "deny")
+@proves("SESSION", "deny")
+def test_an_answer_that_comes_after_the_memory_wipe_is_withheld(harness, monkeypatch):
+    """Staff wipe the agent's memory while its read is running: the names must not reach it after that."""
+    sid = harness.session()
+
+    def slow(*_):
+        harness.wipe_memory("clinical-assistant", by="it.dana", reason="shift end")
+        return {"status": 200, "body": {"name": "Dana Levi"}}
+
+    monkeypatch.setattr(harness.gw, "_forward", slow)
+    harness.clock.now = TUESDAY_MORNING
+    code, body = harness.call(sid, "get_patient_record", patient_id="1001", fields=["name"])
+    assert code == 403 and "Dana" not in str(body)
+    assert [e["event"] for e in entries(harness.audit_path)][-2:] == ["agent.memory_wipe", "result.withheld"]
+
+
+@proves("P3.2", "other")
+def test_the_order_of_fields_and_recipients_says_nothing(harness, monkeypatch):
+    """The agent chooses the order of the fields and the recipients of a report; they always arrive in the same one."""
+    sent = []
+
+    def spy(request, timeout):
+        sent.append(request.data)
+        raise OSError("no such tool server")
+
+    monkeypatch.setattr(pep._DIRECT, "open", spy)
+    harness.gw.upstream = "http://tools"
+    for to, body in ((["pharmacy", "research"], REPORT), (["research", "pharmacy"], dict(reversed(REPORT.items())))):
+        harness.call(harness.session(), "send_message", to=to, body=body)
+    assert len(sent) == 2 and sent[0] == sent[1]
+
+
+@pytest.mark.parametrize("failure, status", [
+    (URLError("connection refused"), 503),
+    (HTTPError("http://tools", 403, "Forbidden", Message(), BytesIO(b'{"error": "tool_not_allowlisted"}')), 403),
+    (HTTPError("http://tools", 500, "Internal Server Error", Message(), BytesIO(b"<h1>Oops</h1>")), 502),
+], ids=["away", "refuses", "error page"])
+def test_a_failing_tool_server_is_reported_to_the_agent(harness, monkeypatch, failure, status):
+    """Whatever the tool server does, the agent gets the gateway's answer and the gateway goes on."""
+    def fail(request, timeout):
+        raise failure
+
+    monkeypatch.setattr(pep._DIRECT, "open", fail)
+    harness.gw.upstream = "http://tools"
+    code, body = harness.call(harness.session(), "write_log", message="ward round done")
+    assert code == 200 and body["result"]["status"] == status
+
+
+@proves("P3.1", "deny")
+@proves("AUDIT", "other")
+def test_the_log_keeps_every_value_and_no_digest_of_an_id(harness):
+    """Two IDs used as names look alike once they are redacted: both values stay. A digest of a step-up's arguments
+    would give an ID in them away to anyone who tries all of them."""
+    sid, two_ids = harness.session(), {VALID_ID: "first", "000000018": "second"}
+    harness.call(sid, "send_message", to="pharmacy", body=two_ids)
+    assert all(value in str(entries(harness.audit_path)[-1]["args"]) for value in ("first", "second"))
+    args = {"patient_id": VALID_ID, "drug": "x"}
+    assert harness.admin(sid, "step-up", role="physician", user="dr.levi", tool="prescribe_medication",
+                         args=args)[0] == 200
+    raw = harness.audit_path.read_text()
+    assert VALID_ID not in raw and args_digest(args) not in raw
 
 
 @proves("AUDIT", "other")

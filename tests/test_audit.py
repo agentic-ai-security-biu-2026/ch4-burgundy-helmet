@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import io
 import json
+import resource
 
 import pytest
-from conftest import TUESDAY_MORNING
+from conftest import TUESDAY_MORNING, TUESDAY_NIGHT
 
 from policyc.__main__ import main
 from policyc.audit import AuditLog, verify
@@ -66,6 +67,32 @@ def test_a_shortened_log_fails_against_its_receipts(harness, monkeypatch, capsys
     assert verify(harness.audit_path)[0]  # the chain alone cannot tell
     code, out = check()
     assert code == 2 and "BROKEN" in out and "1 of the 4 entries the gateway wrote are gone" in out
+
+
+@proves("AUDIT", "other")
+def test_an_entry_is_written_whole_or_nothing_happens(harness):
+    """On a full disk break-glass does not open, and no half entry breaks the chain once there is space again."""
+    sid = harness.session()
+    limits = resource.getrlimit(resource.RLIMIT_FSIZE)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (harness.audit_path.stat().st_size + 40, limits[1]))
+    try:
+        with pytest.raises(OSError):
+            harness.gw.set_flag(sid, "break_glass", "dr.levi", "ER", 600)
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, limits)
+    assert verify(harness.audit_path)[:2] == (True, 1)
+    harness.clock.now = TUESDAY_NIGHT
+    assert harness.denied_by(sid, "get_patient_record", patient_id="1001", fields=["name"]) == ["P1.1"]
+    assert verify(harness.audit_path)[:2] == (True, 2)
+
+
+@proves("AUDIT", "other")
+def test_a_restarted_gateway_vouches_for_the_earlier_entries(harness):
+    """Its first receipt is for the last entry it found, so a new container's output covers the whole log."""
+    _fill(harness)
+    receipts: list[str] = []
+    AuditLog(harness.audit_path, receipt=receipts.append)
+    assert receipts == [verify(harness.audit_path)[2][:16]]
 
 
 @proves("AUDIT", "other")

@@ -36,6 +36,9 @@ def cmd_compile(a: argparse.Namespace) -> int:
         for err in e.errors:
             print(f"  - {err}", file=sys.stderr)
         return 1
+    except (OSError, ValueError, KeyError) as e:  # an unreadable file or a malformed catalog
+        print(f"compile FAILED; nothing was written: {type(e).__name__}: {e}", file=sys.stderr)
+        return 1
     print(emit.report(artifact))
     for path in emit.write_all(artifact, a.out):
         print(f"wrote {path}")
@@ -79,7 +82,7 @@ def cmd_check(a: argparse.Namespace) -> int:
             up.update(tool=a.tool, args_sha256=args_digest(args), used=False)
         session.step_ups.append(up)
     for flag in a.flag:
-        session.flags[flag] = {"by": "offline", "reason": "check", "at": now, "expires": None}
+        session.flags[flag] = {"by": "offline", "reason": "check", "at": now, "expires": now + 1}
     for label in a.seen:
         session.seen[label] = {"at": now, "via": "offline"}
     d = decide(artifact, a.tool, args, session, now)

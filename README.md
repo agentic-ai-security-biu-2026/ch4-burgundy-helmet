@@ -64,13 +64,13 @@ cd ch4-burgundy-helmet
 ```bash
 python3 -m policyc compile policies/hospital.md --catalog catalog/hospital.json --out build
 python3 -m policyc explain    # every control back in plain English, from the IR alone, next to its clause
-python3 -m policyc prove      # 157 tests generated from the IR: every condition on and off, at its edges
+python3 -m policyc prove      # 165 tests generated from the IR: every condition on and off, at its edges
 ```
 
 **2. Test** (allow and deny for every control through the live gateway, the proxy, the audit chain):
 
 ```bash
-pip install pytest && python3 -m pytest      # 209 passed, 6 xfailed (the xfails are documented gaps)
+pip install pytest && python3 -m pytest      # 248 passed, 6 xfailed (the xfails are documented gaps)
 ```
 
 **3. Run the harness and the attack demo:**
@@ -111,7 +111,7 @@ policies/*.md + catalog/*.json ─> policyc compile ─> build/controls.json ─
 | `policyc/ir.py` | artifact format, validation, digests |
 | `policyc/pdp.py` | decision engine: guarded denies, default deny, trusted session facts |
 | `policyc/pep.py` | HTTP gateway: agent, proxy and staff endpoints, forwarding, auditing, what each agent has seen |
-| `policyc/egress.py` / `sandbox.py` | egress proxy and script runner (one script at a time, wiped in between) |
+| `policyc/egress.py` / `sandbox.py` | egress proxy and script runner (one script at a time, each with its own key, wiped in between) |
 | `policyc/audit.py` / `detectors.py` | hash-chained redacted audit log with receipts; national ID and card detectors (plain, split, encoded) |
 | `policyc/explain.py` / `prove.py` / `evidence.py` | IR → plain English; IR → generated tests; the evidence matrix |
 | `catalog/` | tool, field-label, closed-list, agent and role vocabulary (hospital; bank for the organizers' samples) |

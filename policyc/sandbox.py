@@ -1,9 +1,10 @@
 """Script sandbox runner (the backend of the `run_script` tool).
 
 Runs agent-supplied Python in a fresh temp dir with a minimal environment whose
-only network setting points at the egress proxy. Network isolation itself is
-not done here: in compose.yaml this service sits on an internal network with
-no route out, so ignoring the proxy settings gets a script nothing.
+only network setting points at the egress proxy and holds the key that the PEP
+made for this run. Network isolation itself is not done here: in compose.yaml
+this service sits on an internal network with no route out, so ignoring the
+proxy settings gets a script nothing.
 
 Scripts run one at a time, and nothing a script leaves behind reaches the next
 one, which may belong to another session or agent: `container_wipe` kills every
@@ -27,6 +28,7 @@ import threading
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import BinaryIO
 
 LIMIT = 8192
 WRITABLE = ("/tmp", "/dev/shm", "/dev/mqueue")  # all a script can write to in the read-only container
@@ -55,17 +57,25 @@ def container_wipe() -> None:
     subprocess.run(["ipcrm", "--all"], check=True)  # System V shared memory, queues and semaphores
 
 
-def run_code(code: str, proxy: str, timeout: float = 10) -> dict:
-    proxy_url = f"http://{proxy}"
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+def _tail(output: BinaryIO) -> str:
+    output.seek(max(0, output.seek(0, os.SEEK_END) - LIMIT))
+    return output.read().decode(errors="replace")
+
+
+def run_code(code: str, key: str, proxy: str, timeout: float = 10) -> dict:
+    """Run one script. Its output goes to files, not into our memory: a script that never stops printing fills its
+    small /tmp and fails, and the runner lives on."""
+    proxy_url = f"http://script:{key}@{proxy}"
+    with (tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp, tempfile.TemporaryFile() as out,
+          tempfile.TemporaryFile() as err):
         env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": tmp, "NO_PROXY": "", "no_proxy": "",
                "HTTP_PROXY": proxy_url, "HTTPS_PROXY": proxy_url, "http_proxy": proxy_url, "https_proxy": proxy_url}
         try:
-            p = subprocess.run([sys.executable, "-I", "-c", code], cwd=tmp, env=env, capture_output=True,
-                               text=True, timeout=timeout)
+            p = subprocess.run([sys.executable, "-I", "-c", code], cwd=tmp, env=env, stdout=out, stderr=err,
+                               timeout=timeout)
         except subprocess.TimeoutExpired:
             return {"exit": None, "error": f"timed out after {timeout}s"}
-    return {"exit": p.returncode, "stdout": p.stdout[-LIMIT:], "stderr": p.stderr[-LIMIT:]}
+        return {"exit": p.returncode, "stdout": _tail(out), "stderr": _tail(err)}
 
 
 def serve(token: str, proxy: str, host: str = "0.0.0.0", port: int = 8092,
@@ -85,13 +95,14 @@ def serve(token: str, proxy: str, host: str = "0.0.0.0", port: int = 8092,
             if self.path != "/run":
                 return 404, {"error": "not_found"}
             try:
-                script = str(json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))["code"])
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+                script, key = str(body["code"]), str(body["key"])
             except (ValueError, KeyError, TypeError):
-                return 400, {"error": "expected JSON {\"code\": ...}"}
+                return 400, {"error": "expected JSON {\"code\": ..., \"key\": ...}"}
             if not one_at_a_time.acquire(blocking=False):  # the PEP sends one at a time, so a script is calling
                 return 409, {"error": "a script is running"}
             try:
-                return 200, run_code(script, proxy)
+                return 200, run_code(script, key, proxy)
             finally:
                 try:
                     wipe()
